@@ -26,23 +26,58 @@ public partial class Form1 : Form {
     }
 
     public async void UpdateFrame() {
-        var newCanvasSize = new Size(pictureBox.Width, pictureBox.Height);
-        
-        Bitmap bitmap = new(width: newCanvasSize.Width, height: newCanvasSize.Height);
-        
+        Size currentSize = new Size(pictureBox.Width, pictureBox.Height);
 
-        await foreach  (var image in _scene.StartRenderFrames(newCanvasSize)) {
-            using(var g = Graphics.FromImage(bitmap)) {
-                g.Clear(Color.SkyBlue);
+        Bitmap frontBuffer = new Bitmap(currentSize.Width, currentSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        Bitmap backBuffer = new Bitmap(currentSize.Width, currentSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+
+        // Set initial image
+        pictureBox.Invoke(new MyDelegate(UpdateImage), frontBuffer);
+
+        while (true) {
+            // Check for resize
+            var newSize = new Size(pictureBox.Width, pictureBox.Height);
+            if (newSize.Width <= 0 || newSize.Height <= 0) {
+                await Task.Delay(50);
+                continue;
             }
 
-            foreach(var pair in image) {
-                var color = pair.Value?.ToColor();
-                if(color != null) {
-                    bitmap.SetPixel(pair.Key.X, pair.Key.Y, color: (Color)color);
-                }
+            if (newSize != currentSize) {
+                // recreate buffers on resize
+                var oldFront = frontBuffer;
+                var oldBack = backBuffer;
+
+                var newFront = new Bitmap(newSize.Width, newSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                var newBack = new Bitmap(newSize.Width, newSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+
+                frontBuffer = newFront;
+                backBuffer = newBack;
+                currentSize = newSize;
+
+                // set the pictureBox to use the new front buffer before disposing old ones
+                pictureBox.Invoke(new MyDelegate(UpdateImage), frontBuffer);
+
+                // now dispose old buffers
+                try { oldFront.Dispose(); } catch { }
+                try { oldBack.Dispose(); } catch { }
             }
-            pictureBox.Invoke(new MyDelegate(UpdateImage), bitmap);
+
+            // Render into backBuffer
+            var rendered = await _scene.RenderFrameAsync(currentSize, backBuffer);
+
+            // perform swap of local references
+            var tmp = frontBuffer;
+            frontBuffer = backBuffer;
+            backBuffer = tmp;
+
+            // Swap image on UI thread to show the newly rendered frontBuffer
+            pictureBox.Invoke((Action)(() => {
+                pictureBox.Image = frontBuffer;
+                pictureBox.Invalidate();
+            }));
+
+            // small yield to UI thread
+            await Task.Yield();
         }
     }
 

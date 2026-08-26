@@ -6,44 +6,37 @@ namespace RayTracing2._0.Infostructure;
 
 public struct VecColor
 {
-    private int R
+    // float components for SIMD-friendly arithmetic
+    private float _r;
+    private float _g;
+    private float _b;
+
+    public VecColor(float r, float g, float b)
     {
-        get => _r;
-        init => _r = (byte)Math.Min(255, Math.Max(0, value));
+        _r = r;
+        _g = g;
+        _b = b;
     }
 
-    private int G
-    {
-        get => _g;
-        init => _g = (byte)Math.Min(255, Math.Max(0, value));
-    }
-
-    private int B
-    {
-        get => _b;
-        init => _b = (byte)Math.Min(255, Math.Max(0, value));
-    }
-
-    private byte _r;
-    private byte _g;
-    private byte _b;
-
-    public VecColor(int r, int g, int b)
-    {
-        R = r;
-        G = g;
-        B = b;
-    }
-
-    public static VecColor Empty => new(0, 0, 0);
-
-    public static VecColor Full => new(255, 255, 255);
+    public static VecColor Empty => new(0f, 0f, 0f);
+    public static VecColor Full => new(255f, 255f, 255f);
 
     public Color ToColor()
     {
-        return Color.FromArgb(255, _r, _g, _b);
+        int ri = Math.Clamp((int)MathF.Round(_r), 0, 255);
+        int gi = Math.Clamp((int)MathF.Round(_g), 0, 255);
+        int bi = Math.Clamp((int)MathF.Round(_b), 0, 255);
+        return Color.FromArgb(255, ri, gi, bi);
     }
-    
+
+    public int ToPackedArgb()
+    {
+        int ri = Math.Clamp((int)MathF.Round(_r), 0, 255);
+        int gi = Math.Clamp((int)MathF.Round(_g), 0, 255);
+        int bi = Math.Clamp((int)MathF.Round(_b), 0, 255);
+        return (255 << 24) | (ri << 16) | (gi << 8) | bi;
+    }
+
     public static VecColor FromRgba(Rgba32 color)
     {
         return new VecColor(color.R, color.G, color.B);
@@ -54,54 +47,19 @@ public struct VecColor
         return new VecColor(color.R, color.G, color.B);
     }
 
-    public static VecColor operator +(VecColor c1, VecColor c2)
-    {
-        return new VecColor(c1.R + c2.R, c1.G + c2.G, c1.B + c2.B);
-    }
+    // Per-component arithmetic with floats (SIMD friendly)
+    public static VecColor operator +(VecColor c1, VecColor c2) => new(c1._r + c2._r, c1._g + c2._g, c1._b + c2._b);
+    public static VecColor operator -(VecColor c1, VecColor c2) => new(c1._r - c2._r, c1._g - c2._g, c1._b - c2._b);
+    public static VecColor operator *(VecColor c1, VecColor c2) => new(c1._r * c2._r, c1._g * c2._g, c1._b * c2._b);
 
-    public static VecColor operator -(VecColor c1, VecColor c2)
-    {
-        return new VecColor(c1.R - c2.R, c1.G - c2.G, c1.B - c2.B);
-    }
-
-    public static VecColor operator *(VecColor c1, VecColor c2)
-    {
-        return new VecColor(c1.G * c2.B - c1.B * c2.G, c1.B * c2.R - c1.R * c2.B, c1.R * c2.G - c1.G * c2.R);
-    }
-
-    public static VecColor operator *(VecColor c1, double coef)
-    {
-        return new VecColor((int)(c1.R * coef), (int)(c1.G * coef), (int)(c1.B * coef));
-    }
-
-    public static VecColor operator +(VecColor c1, double coef)
-    {
-        return new VecColor((int)(c1.R + coef), (int)(c1.G + coef), (int)(c1.B + coef));
-    }
-
-    public static VecColor operator /(VecColor c1, double coef)
-    {
-        return new VecColor((int)(c1.R / coef), (int)(c1.G / coef), (int)(c1.B / coef));
-    }
-
-    public static VecColor operator *(double coef, VecColor c1)
-    {
-        return c1 * coef;
-    }
-
-    public static VecColor operator +(double coef, VecColor c1)
-    {
-        return c1 + coef;
-    }
+    public static VecColor operator *(VecColor c1, double coef) => new((float)(c1._r * coef), (float)(c1._g * coef), (float)(c1._b * coef));
+    public static VecColor operator +(VecColor c1, double coef) => new((float)(c1._r + coef), (float)(c1._g + coef), (float)(c1._b + coef));
+    public static VecColor operator /(VecColor c1, double coef) => new((float)(c1._r / coef), (float)(c1._g / coef), (float)(c1._b / coef));
+    public static VecColor operator *(double coef, VecColor c1) => c1 * coef;
+    public static VecColor operator +(double coef, VecColor c1) => c1 + coef;
 
     public static VecColor Intersection(VecColor c1, VecColor c2)
     {
-        return new VecColor(_getMinRealColorValue(c1.R, c2.R), _getMinRealColorValue(c1.G, c2.G), _getMinRealColorValue(c1.B, c2.B));
-    }
-
-
-    private static int _getMinRealColorValue(int canal1, int canal2)
-    {
-        return Math.Max(0, Math.Min(canal1, canal2));
+        return new VecColor(MathF.Max(0f, MathF.Min(c1._r, c2._r)), MathF.Max(0f, MathF.Min(c1._g, c2._g)), MathF.Max(0f, MathF.Min(c1._b, c2._b)));
     }
 }

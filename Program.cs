@@ -10,8 +10,22 @@ static class Program
     /// The main entry point for the application.
     /// </summary>
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
+        // If started with --bench, run Benchmarker and exit
+        if (args != null && args.Length > 0 && args[0] == "--bench")
+        {
+            AllocConsole();
+            Console.WriteLine("Running benchmarks...");
+            // default frame size and tile sizes
+            var frameSize = new System.Drawing.Size(800, 600);
+            var tileSizes = new int[] { 8, 16, 32 };
+            // quick depth sweep: 1,2,4
+            var rayDepths = new int[] { 1, 2, 4 };
+            Benchmarker.RunAsync(frameSize, tileSizes, rayDepths, iterations: 3).GetAwaiter().GetResult();
+            Console.WriteLine("Benchmarks completed.");
+            return;
+        }
 
         // var scene = new Scene();
         // var frameSize = new Size(7680, 4320);
