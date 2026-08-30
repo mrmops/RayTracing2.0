@@ -14,12 +14,14 @@ public class Cube : ISceneObject
     private Vector3 _center;
     private List<Triangle> _triangles;
     private readonly Sphere _container;
+    private readonly int _size;
     public TextureMaterial Material { get; }
     
     public Cube(TextureMaterial material, int size, Vector3 center)
     {
         Material = material;
         _center = center;
+        _size = size;
         _container = new Sphere(center, size * Math.Sqrt(3), new EmptyMaterial());
 
         var vertexes = new List<Vector3>();
@@ -187,6 +189,12 @@ public class Cube : ISceneObject
                 yield return (t, triangle);
             }
         }
+    }
+
+    public Bounds GetBounds()
+    {
+        var half = _size / 2f;
+        return new Bounds(_center - new Vector3(half), _center + new Vector3(half));
     }
 
     /*private Vector3 NewRandomNormal(Vector3 normal)

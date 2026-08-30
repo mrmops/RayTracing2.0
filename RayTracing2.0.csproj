@@ -29,11 +29,23 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.CSharp" Version="4.7.0" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.0.1" />
+    <PackageReference Include="AssimpNet" Version="5.0.0-beta1" />
     <PackageReference Include="System.Data.DataSetExtensions" Version="4.5.0" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="Textures" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Include 3d models and their resources in the output so loader can find them at runtime -->
+    <Content Include="3dobj\**\*.*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+  <ItemGroup>
+      <Content Include="Textures\*.*">
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </Content>
+    </ItemGroup>
   <ItemGroup>
     <None Remove="Textures\colors.tga" />
     <Content Include="Textures\colors.tga">
@@ -51,6 +63,9 @@
   </ItemGroup>
   <ItemGroup>
     <None Update="Textures\normals.tga">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </None>
+    <None Update="Textures\parameters4.tga">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
   </ItemGroup>

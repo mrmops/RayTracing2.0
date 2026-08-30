@@ -3,12 +3,14 @@ using System.Drawing;
 using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Collections.Generic;
 using System.Windows.Forms;
 using Timer = System.Windows.Forms.Timer;
 
 namespace RayTracing2._0;
 
-public partial class Form1 : Form {
+public partial class Form1 : Form
+{
     private readonly Timer _timer = new() { Interval = 1 };
     private readonly Scene _scene = new();
     protected override bool DoubleBuffered { get; set; } = true;
@@ -16,16 +18,49 @@ public partial class Form1 : Form {
     private int _angleX;
     private bool _navigate;
 
-    public Form1() {
+    public Form1()
+    {
         InitializeComponent();
         pictureBox.KeyDown += NavigateCamera;
         pictureBox.MouseMove += RotateCamera;
         pictureBox.MouseClick += ToggleIsNavigation;
         Size = new Size(200, 200);
-        new Thread(UpdateFrame).Start();
+
+        // On shown: import models from output 3dobj/friren folder (if present) on background thread, then start render thread
+        Shown += async (_, __) =>
+        {
+            try
+            {
+                var baseDir = AppContext.BaseDirectory;
+                var modelDir = System.IO.Path.Combine(baseDir, "3dobj", "friren");
+                if (System.IO.Directory.Exists(modelDir))
+                {
+                    var files = new List<string>();
+                    files.AddRange(System.IO.Directory.EnumerateFiles(modelDir, "*.glb"));
+                    files.AddRange(System.IO.Directory.EnumerateFiles(modelDir, "*.gltf"));
+                    await Task.Run(() =>
+                    {
+                        foreach (var f in files)
+                        {
+                            Console.WriteLine($"Loading model: {f}");
+                            _scene.LoadModel(f);
+                        }
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Model load error: {ex.Message}");
+            }
+
+
+            _scene.DumpStats();
+            new Thread(UpdateFrame) { IsBackground = true }.Start();
+        };
     }
 
-    public async void UpdateFrame() {
+    public async void UpdateFrame()
+    {
         Size currentSize = new Size(pictureBox.Width, pictureBox.Height);
 
         Bitmap frontBuffer = new Bitmap(currentSize.Width, currentSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -34,15 +69,18 @@ public partial class Form1 : Form {
         // Set initial image
         pictureBox.Invoke(new MyDelegate(UpdateImage), frontBuffer);
 
-        while (true) {
+        while (true)
+        {
             // Check for resize
             var newSize = new Size(pictureBox.Width, pictureBox.Height);
-            if (newSize.Width <= 0 || newSize.Height <= 0) {
+            if (newSize.Width <= 0 || newSize.Height <= 0)
+            {
                 await Task.Delay(50);
                 continue;
             }
 
-            if (newSize != currentSize) {
+            if (newSize != currentSize)
+            {
                 // recreate buffers on resize
                 var oldFront = frontBuffer;
                 var oldBack = backBuffer;
@@ -71,7 +109,8 @@ public partial class Form1 : Form {
             backBuffer = tmp;
 
             // Swap image on UI thread to show the newly rendered frontBuffer
-            pictureBox.Invoke((Action)(() => {
+            pictureBox.Invoke((Action)(() =>
+            {
                 pictureBox.Image = frontBuffer;
                 pictureBox.Invalidate();
             }));
@@ -83,30 +122,39 @@ public partial class Form1 : Form {
 
     public delegate void MyDelegate(Bitmap bitmap);
 
-    private void UpdateImage(Bitmap bitmap) {
-        try {
+    private void UpdateImage(Bitmap bitmap)
+    {
+        try
+        {
             pictureBox.Image = bitmap;
         }
-        catch (Exception e) {
+        catch (Exception e)
+        {
             Console.WriteLine(e);
             Console.ReadLine();
             throw;
         }
     }
 
-    private void ToggleIsNavigation(object? sender, MouseEventArgs e) {
+    private void ToggleIsNavigation(object? sender, MouseEventArgs e)
+    {
         _navigate = !_navigate;
-        if(_navigate) {
+        if (_navigate)
+        {
             Point leftTop = pictureBox.PointToScreen(new Point(pictureBox.Width / 2, pictureBox.Height / 2));
             Cursor.Position = leftTop;
             Cursor.Hide();
-        } else {
+        }
+        else
+        {
             Cursor.Show();
         }
     }
 
-    private void RotateCamera(object? sender, MouseEventArgs e) {
-        if(!_navigate) {
+    private void RotateCamera(object? sender, MouseEventArgs e)
+    {
+        if (!_navigate)
+        {
             return;
         }
 
@@ -134,39 +182,55 @@ public partial class Form1 : Form {
 
     private void pictureBox_Click(object sender, EventArgs e) => pictureBox.Focus();
 
-    private void NavigateCamera(object? sender, KeyEventArgs e) {
-        if(!_navigate)
+    private void NavigateCamera(object? sender, KeyEventArgs e)
+    {
+        if (!_navigate)
             return;
 
         var d = 0.2f;
         var camera = _scene.CameraPosition;
-        switch(e.KeyCode) {
-            case Keys.A: {
-                _scene.CameraPosition = Vector3.Transform(new Vector3(-d, 0, 0), _scene.RotationMatrix) + camera;
-                return;
-            }
-            case Keys.D: {
-                _scene.CameraPosition = Vector3.Transform(new Vector3(d, 0, 0), _scene.RotationMatrix) + camera;
-                return;
-            }
-            case Keys.W: {
-                _scene.CameraPosition = Vector3.Transform(new Vector3(0, 0, d), _scene.RotationMatrix) + camera;
-                return;
-            }
-            case Keys.S: {
-                _scene.CameraPosition = Vector3.Transform(new Vector3(0, 0, -d), _scene.RotationMatrix) + camera;
-                return;
-            }
+        switch (e.KeyCode)
+        {
+            case Keys.A:
+                {
+                    _scene.CameraPosition = Vector3.Transform(new Vector3(-d, 0, 0), _scene.RotationMatrix) + camera;
+                    break;
+                }
+            case Keys.D:
+                {
+                    _scene.CameraPosition = Vector3.Transform(new Vector3(d, 0, 0), _scene.RotationMatrix) + camera;
+                    break;
+                }
+            case Keys.W:
+                {
+                    _scene.CameraPosition = Vector3.Transform(new Vector3(0, 0, d), _scene.RotationMatrix) + camera;
+                    break;
+                }
+            case Keys.S:
+                {
+                    _scene.CameraPosition = Vector3.Transform(new Vector3(0, 0, -d), _scene.RotationMatrix) + camera;
+                    break;
+                }
 
-            case Keys.Space: {
-                _scene.CameraPosition = new Vector3(0, d, 0) + camera;
-                return;
-            }
+            case Keys.Space:
+                {
+                    _scene.CameraPosition = new Vector3(0, d, 0) + camera;
+                    break;
+                }
 
-            case Keys.ShiftKey: {
-                _scene.CameraPosition = new Vector3(0, -d, 0) + camera;
-                return;
-            }
+            case Keys.ShiftKey:
+                {
+                    _scene.CameraPosition = new Vector3(0, -d, 0) + camera;
+                    break;
+                }
         }
+
+        label1.Text = $"Camera Position: {_scene.CameraPosition.X:F2}, {_scene.CameraPosition.Y:F2}, {_scene.CameraPosition.Z:F2}";
+        label1.Invalidate();
+    }
+
+    private void label1_Click(object sender, EventArgs e)
+    {
+
     }
 }

@@ -58,6 +58,12 @@ public struct VecColor
     public static VecColor operator *(double coef, VecColor c1) => c1 * coef;
     public static VecColor operator +(double coef, VecColor c1) => c1 + coef;
 
+    // Component-wise product in the same 0..255 space both operands live in: an albedo
+    // channel of 255 lets the light through untouched, 0 swallows it. Plain operator* would
+    // multiply the raw byte magnitudes and blow the result up by a factor of 255.
+    public static VecColor Modulate(VecColor light, VecColor albedo) =>
+        new(light._r * albedo._r / 255f, light._g * albedo._g / 255f, light._b * albedo._b / 255f);
+
     public static VecColor Intersection(VecColor c1, VecColor c2)
     {
         return new VecColor(MathF.Max(0f, MathF.Min(c1._r, c2._r)), MathF.Max(0f, MathF.Min(c1._g, c2._g)), MathF.Max(0f, MathF.Min(c1._b, c2._b)));

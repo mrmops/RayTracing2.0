@@ -21,6 +21,11 @@ public class Sphere : SphereBase, ISceneObject, IRenderObject
         return base.GetIntersectedRayCoefficients(ray).Select(rayCoef => (coef: rayCoef, (IRenderObject)this));
     }
 
+    public Bounds GetBounds()
+    {
+        return Bounds.FromSphere(Center, (float)Radius);
+    }
+
     public MaterialData GetMaterialByIntersection(Vector3 intersectionPoint)
     {
         return MaterialData.FromMaterial(Material, GetNormalUnitVector(intersectionPoint));

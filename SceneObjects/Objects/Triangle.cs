@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Numerics;
 using System.Threading;
 using RayTracing2._0.Infostructure;
@@ -17,6 +17,9 @@ public class Triangle : IRenderObject
     private readonly Vector2 _textureAcBasisVector;
 
     private readonly Matrix2x2 _inverseTextureTransitionMatrix;
+
+    // Constant for a flat triangle, so it is worth deriving once up front.
+    private readonly TangentBasis _tangentBasis;
     public TexturePoint SideA { get; }
     public TexturePoint SideB { get; }
     public TexturePoint SideC { get; }
@@ -52,6 +55,14 @@ public class Triangle : IRenderObject
 
         // Вычисляем обратную матрицу перехода
         _inverseTextureTransitionMatrix = GetInverseMatrix(transitionMatrix);
+
+        _tangentBasis = TangentBasis.FromTriangle(
+            PlaneNormal,
+            _sideAbVector,
+            _sideAcVector,
+            _textureAbBasisVector,
+            _textureAcBasisVector
+        );
     }
 
     public bool FindIntersectedRayCoefficients(Ray ray, out float t)
@@ -79,34 +90,22 @@ public class Triangle : IRenderObject
 
     public MaterialData GetMaterialByIntersection(Vector3 intersectionPoint)
     {
-        var triangleCoordinates = GetBarycentricCoordinates(intersectionPoint);
+        // Compute barycentric coordinates (alpha, beta) for the intersection point
+        // alpha = area(PBC)/area(ABC) -> weight for vertex A
+        // beta  = area(PCA)/area(ABC) -> weight for vertex B
+        var bary = GetBarycentricCoordinates(intersectionPoint);
+        var alpha = bary.X;
+        var beta = bary.Y;
+        var gamma = 1f - alpha - beta; // weight for vertex C
 
-        var textureCoordinates = ConvertToNewBasis(triangleCoordinates);
+        var texA = SideA.TextureCoordinates;
+        var texB = SideB.TextureCoordinates;
+        var texC = SideC.TextureCoordinates;
 
-       
+        // Interpolate texture coordinates using barycentric weights: uv = alpha*A + beta*B + gamma*C
+        var textureCoordinates = alpha * texA + beta * texB + gamma * texC;
 
-        // if (textureCoordinates.X <= -0.9 || textureCoordinates.Y <= -0.9)
-        // {
-        //     Console.WriteLine($"{triangleCoordinates}, {textureCoordinates}");
-        //     
-        // }
-        //
-        // return new MaterialData(
-        //     new VecColor(
-        //         (int)(textureCoordinates.X * 255),
-        //         (int)(textureCoordinates.Y * 255),
-        //         0
-        //     ),
-        //     PlaneNormal,
-        //     new MaterialParameters(
-        //         0,
-        //         1,
-        //         0,
-        //         1
-        //     )
-        // );
-
-        return Material.GetMaterialData(textureCoordinates, PlaneNormal);
+        return Material.GetMaterialData(textureCoordinates, _tangentBasis);
     }
 
     Vector2 GetBarycentricCoordinates(Vector3 point)

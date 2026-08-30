@@ -50,6 +50,13 @@ public class Lens : ISceneObject, IRenderObject
         return MaterialData.FromMaterial(Material, _getNormalUnitVector(intersectionPoint));
     }
 
+    public Bounds GetBounds()
+    {
+        var b1 = Bounds.FromSphere(_sphere1.Center, (float)_sphere1.Radius);
+        var b2 = Bounds.FromSphere(_sphere2.Center, (float)_sphere2.Radius);
+        return Bounds.Union(b1, b2);
+    }
+
     private Vector3 _getNormalUnitVector(Vector3 crossPoint)
     {
         if (Math.Abs(Vector3.Distance(crossPoint, _sphere2.Center) - _sphere2.Radius) < 1e-3)

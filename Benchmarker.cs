@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Diagnostics;
 using System.Drawing;
@@ -43,6 +43,7 @@ namespace RayTracing2._0
                         await sceneObj.RenderFrameAsync(frameSize, bmp);
                         sw.Stop();
 
+                        bmp.Save(Environment.GetEnvironmentVariable("SHOT") ?? "shot.png", System.Drawing.Imaging.ImageFormat.Png);
                         var ms = sw.Elapsed.TotalMilliseconds;
                         var pxPerSec = (frameSize.Width * (double)frameSize.Height) / Math.Max(1e-6, sw.Elapsed.TotalSeconds);
 
@@ -89,7 +90,8 @@ namespace RayTracing2._0
             public Scene Scene { get; }
             public SceneWrapper()
             {
-                Scene = new Scene();
+                // Benchmarks are the one place worth paying the per-ray timing overhead for.
+                Scene = new Scene { EnableTelemetry = true };
             }
             public void Dispose()
             {
