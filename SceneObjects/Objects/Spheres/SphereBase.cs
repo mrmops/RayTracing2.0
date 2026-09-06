@@ -24,8 +24,18 @@ public class SphereBase
         return Vector3.Normalize(normalPoint);
     }
 
-    public IEnumerable<float> GetIntersectedRayCoefficients(Ray ray)
+    // Both roots at once, ordered, through out parameters. The version this replaces was an
+    // iterator handing back one float at a time, and a ray tracer asks this question a few
+    // million times per frame: the iterator object alone outweighed the arithmetic inside it.
+    //
+    // The direction is not normalised, so `a` is its length squared rather than 1 and cannot
+    // be dropped - but it is also strictly positive, which is what lets the roots come out in
+    // order without a comparison.
+    public bool TryGetIntersections(Ray ray, out float near, out float far)
     {
+        near = 0f;
+        far = 0f;
+
         var oc = ray.StartPoint - Center;
 
         var a = ray.DirectionDot;
@@ -35,15 +45,26 @@ public class SphereBase
         var discriminant = b * b - 4 * a * c;
         if (discriminant < 0)
         {
+            return false;
+        }
+
+        var rootOfDiscriminant = Math.Sqrt(discriminant);
+        var inverseDoubleA = 1.0 / (2 * a);
+
+        near = (float)((-b - rootOfDiscriminant) * inverseDoubleA);
+        far = (float)((-b + rootOfDiscriminant) * inverseDoubleA);
+
+        return true;
+    }
+
+    public IEnumerable<float> GetIntersectedRayCoefficients(Ray ray)
+    {
+        if (!TryGetIntersections(ray, out var near, out var far))
+        {
             yield break;
         }
 
-        var doubleA = 2 * a;
-        var minusB = -b;
-        var rootOfDiscriminant = Math.Sqrt(discriminant);
-
-        yield return (float)(minusB + rootOfDiscriminant) / doubleA;
-
-        yield return ((float)(minusB - rootOfDiscriminant) / doubleA);
+        yield return far;
+        yield return near;
     }
 }

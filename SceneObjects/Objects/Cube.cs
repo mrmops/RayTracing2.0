@@ -5,15 +5,16 @@ using System.Numerics;
 using RayTracing2._0.Infostructure;
 using RayTracing2._0.SceneObjects.Materials;
 using RayTracing2._0.SceneObjects.Objects.Models;
-using RayTracing2._0.SceneObjects.Objects.Spheres;
 
 namespace RayTracing2._0.SceneObjects.Objects;
 
 public class Cube : ISceneObject
 {
     private Vector3 _center;
-    private List<Triangle> _triangles;
-    private readonly Sphere _container;
+
+    // An array rather than a List: the traversal walks it once per ray, and an array indexes
+    // without going through a property and lays its elements out contiguously.
+    private readonly Triangle[] _triangles;
     private readonly int _size;
     public TextureMaterial Material { get; }
     
@@ -22,7 +23,6 @@ public class Cube : ISceneObject
         Material = material;
         _center = center;
         _size = size;
-        _container = new Sphere(center, size * Math.Sqrt(3), new EmptyMaterial());
 
         var vertexes = new List<Vector3>();
         for (int x = -1; x <= 1; x += 2)
@@ -36,7 +36,7 @@ public class Cube : ISceneObject
             }
         }
 
-        _triangles = CreateTriangle(vertexes);
+        _triangles = CreateTriangle(vertexes).ToArray();
     }
 
     private List<Triangle> CreateTriangle(List<Vector3> vertexes)
@@ -174,14 +174,12 @@ public class Cube : ISceneObject
         };
     }
 
+    // The bounding sphere this used to consult first could not reject anything: the test was
+    // whether the infinite line meets the sphere, and the camera stands inside this cube - the
+    // room the whole scene sits in - so the answer was always yes. It cost an iterator and a
+    // LINQ Any() per ray to say so. Twelve triangles are cheap enough to walk directly.
     public IEnumerable<(float, IRenderObject)> FindIntersectedRayCoefficients(Ray ray)
     {
-        if (!_container.FindIntersectedRayCoefficients(ray).Any())
-        {
-            yield break;
-        }
-
-
         foreach (var triangle in _triangles)
         {
             if (triangle.FindIntersectedRayCoefficients(ray, out var t))
@@ -189,6 +187,42 @@ public class Cube : ISceneObject
                 yield return (t, triangle);
             }
         }
+    }
+
+    // Nearest hit without going through the enumerator above, which is what the default
+    // implementation on ISceneObject did. Same twelve triangles, no allocation, and the
+    // interval shrinks as it goes so a later triangle behind an earlier one is dropped on a
+    // comparison rather than found and thrown away by the caller.
+    public bool TryGetClosestIntersection(Ray ray, float tMin, float tMax, out float t, out IRenderObject? hit)
+    {
+        t = tMax;
+        hit = null;
+
+        foreach (var triangle in _triangles)
+        {
+            if (triangle.FindIntersectedRayCoefficients(ray, out var hitLength) && hitLength > tMin && hitLength < t)
+            {
+                t = hitLength;
+                hit = triangle;
+            }
+        }
+
+        return hit != null;
+    }
+
+    // A blocked segment is a blocked segment: the first triangle in the way ends the search,
+    // where the nearest-hit version has to look at all twelve.
+    public bool IsIntersected(Ray ray, float tMin, float tMax)
+    {
+        foreach (var triangle in _triangles)
+        {
+            if (triangle.FindIntersectedRayCoefficients(ray, out var t) && t > tMin && t < tMax)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public Bounds GetBounds()

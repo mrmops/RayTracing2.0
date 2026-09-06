@@ -12,11 +12,13 @@ public record struct MaterialData(
         return new MaterialData(
             color ?? material.Color,
             normal,
+            // IMaterial keeps its doubles: those are authored by hand and read once, so the
+            // narrowing happens here rather than through the shading loop.
             new MaterialParameters(
-                material.ReflectCoef,
-                material.SpecularCoef,
-                material.RefractiveCoef,
-                material.AbsorptionCoefficient
+                (float)material.ReflectCoef,
+                (float)material.SpecularCoef,
+                (float)material.RefractiveCoef,
+                (float)material.AbsorptionCoefficient
             )
         );
     }

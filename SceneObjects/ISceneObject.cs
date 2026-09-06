@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Numerics;
 using RayTracing2._0.Infostructure;
 
 namespace RayTracing2._0.SceneObjects;
@@ -33,4 +35,45 @@ public interface ISceneObject
     // so implementations are free to bail out on the first one they find.
     bool IsIntersected(Ray ray, float tMin, float tMax) =>
         TryGetClosestIntersection(ray, tMin, tMax, out _, out _);
+
+    // The packet counterpart of TryGetClosestIntersection: Vector<float>.Count rays share one
+    // traversal. `intersectionRayLength` carries the hit distance of every lane and keeps that
+    // lane's maxRayCoefficient where it missed; `renderObjects` takes what each lane hit and a
+    // null where it missed, and has to be exactly Vector<float>.Count long.
+    //
+    // The hits cannot ride home in a Vector<T> the way the distances do - a SIMD register holds
+    // numbers, not object references - which is the reason for the span. Objects that vectorise
+    // this keep the reference out of the traversal entirely and carry an index instead.
+    //
+    // The default here is a lane-by-lane walk over the scalar path. It is no faster than
+    // calling that path directly; it exists so that only the objects actually worth
+    // vectorising - a mesh with a BVH and a triangle count to match - have to write the real one.
+    bool TryGetClosestIntersectionWithRaysPacket(
+        in RayPacket rays,
+        Vector<float> minRayLengthCoefficient,
+        Vector<float> maxRayCoefficient,
+        out Vector<float> intersectionRayLength,
+        Span<IRenderObject?> renderObjects
+    )
+    {
+        Span<float> lengths = stackalloc float[Vector<float>.Count];
+        var anyHit = false;
+
+        for (var lane = 0; lane < Vector<float>.Count; lane++)
+        {
+            anyHit |= TryGetClosestIntersection(
+                rays.GetRay(lane),
+                minRayLengthCoefficient[lane],
+                maxRayCoefficient[lane],
+                out var length,
+                out var hit
+            );
+
+            lengths[lane] = length;
+            renderObjects[lane] = hit;
+        }
+
+        intersectionRayLength = new Vector<float>(lengths);
+        return anyHit;
+    }
 }

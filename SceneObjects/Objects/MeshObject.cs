@@ -31,8 +31,8 @@ namespace RayTracing2._0.SceneObjects.Objects
         // colour instead of the mesh texture. The width is a fraction of the triangle's
         // height (0..0.5), not a world distance, so the lines stay visible whatever the
         // triangles are sized like.
-        public static bool ShowEdges { get; set; } = true;
-        public static float EdgeWidth { get; set; } = 0.08f;
+        public static bool ShowEdges { get; set; } = false;
+        public static float EdgeWidth { get; set; } = 0.04f;
         public static VecColor EdgeColor { get; set; } = VecColor.FromColor(Color.Magenta);
         // Flat and opaque, so the highlight reads as a line and not as part of the surface.
         private static readonly MaterialParameters EdgeParameters = new(0, 500, 0, 1);
@@ -71,6 +71,7 @@ namespace RayTracing2._0.SceneObjects.Objects
                 if (!node.Bounds.Intersect(ray, MinRayLength, float.PositiveInfinity)) continue;
                 if (node.TriIndices != null)
                 {
+
                     foreach (var ti in node.TriIndices)
                     {
                         if (TryIntersectTriangle(ti, ray, out var t))
@@ -154,6 +155,166 @@ namespace RayTracing2._0.SceneObjects.Objects
             }
 
             return false;
+        }
+
+        // A lane that has hit nothing yet. It has to be a number rather than a null reference:
+        // the triangle each lane is closest to travels through the traversal inside a
+        // Vector<int>, and only becomes a MeshTriangle once the traversal is over.
+        private const int NoTriangle = -1;
+
+        private const float DeterminantEpsilon = 1e-8f;
+
+        // Vector<float>.Count rays down one BVH traversal. Compared with the scalar version
+        // above, three things change and nothing else does:
+        //
+        //  - the box test returns a mask instead of a bool, and a node is skipped only once
+        //    every lane has rejected it. One lane still interested drags the whole packet in.
+        //  - the shrinking interval is per lane. `intersectionRayLength` is both the running
+        //    best hit and the tMax the next box test prunes against, exactly as `t` is in the
+        //    scalar loop, only Vector<float>.Count wide.
+        //  - the hit is a triangle index, not a reference, until the traversal is over.
+        //
+        // What this does NOT change is how much work gets done: the lanes share an instruction
+        // stream, so a packet costs whatever its least lucky ray costs. That pays for a bundle
+        // of neighbouring primary rays, which descend into the same nodes; scattered secondary
+        // rays end up walking each other's subtrees and are better off taking the scalar path
+        // one at a time.
+        public bool TryGetClosestIntersectionWithRaysPacket(
+            in RayPacket rays,
+            Vector<float> minRayLengthCoefficient,
+            Vector<float> maxRayCoefficient,
+            out Vector<float> intersectionRayLength,
+            Span<IRenderObject?> renderObjects
+        )
+        {
+            intersectionRayLength = maxRayCoefficient;
+            renderObjects.Clear();
+
+            if (_bvhRoot == null) return false;
+
+            var hitTriangle = new Vector<int>(NoTriangle);
+
+            var stack = new Stack<BVHNode>();
+            stack.Push(_bvhRoot);
+            while (stack.Count > 0)
+            {
+                var node = stack.Pop();
+
+                var alive = node.Bounds.IntersectPacket(rays, minRayLengthCoefficient, intersectionRayLength);
+                if (Vector.EqualsAll(alive, Vector<int>.Zero)) continue;
+
+                if (node.TriIndices != null)
+                {
+                    foreach (var ti in node.TriIndices)
+                    {
+                        IntersectTrianglePacket(
+                            ti,
+                            rays,
+                            minRayLengthCoefficient,
+                            ref intersectionRayLength,
+                            ref hitTriangle
+                        );
+                    }
+                }
+                else
+                {
+                    if (node.Left != null) stack.Push(node.Left);
+                    if (node.Right != null) stack.Push(node.Right);
+                }
+            }
+
+            // Lanes that hit nothing keep the maxRayCoefficient they came in with and a null
+            // object, which is what the scalar TryGetClosestIntersection leaves behind too.
+            var anyHit = false;
+            for (var lane = 0; lane < Vector<int>.Count; lane++)
+            {
+                var ti = hitTriangle[lane];
+                if (ti == NoTriangle) continue;
+
+                renderObjects[lane] = _triangleRefs[ti];
+                anyHit = true;
+            }
+
+            return anyHit;
+        }
+
+        // Moller-Trumbore the other way round: one triangle against the whole packet. Its three
+        // vertices broadcast into registers once and stay there for every lane.
+        //
+        // Each `return false` of the scalar test becomes one more AND into an active mask.
+        // There is nothing to return early from when the lanes share an instruction stream, and
+        // the arithmetic below runs for the dead lanes regardless - masking them off is what
+        // keeps their results from being written back. The all-lanes-dead checks are the only
+        // genuine early-outs, and they earn their keep because a leaf is _bvhLeafSize triangles
+        // deep and the mask only ever shrinks.
+        private void IntersectTrianglePacket(
+            int triIndex,
+            in RayPacket rays,
+            Vector<float> tMin,
+            ref Vector<float> tBest,
+            ref Vector<int> hitTriangle
+        )
+        {
+            var a = _vertices[_indices[triIndex * 3 + 0]];
+            var edge1 = _vertices[_indices[triIndex * 3 + 1]] - a;
+            var edge2 = _vertices[_indices[triIndex * 3 + 2]] - a;
+
+            var ax = new Vector<float>(a.X);
+            var ay = new Vector<float>(a.Y);
+            var az = new Vector<float>(a.Z);
+
+            var e1x = new Vector<float>(edge1.X);
+            var e1y = new Vector<float>(edge1.Y);
+            var e1z = new Vector<float>(edge1.Z);
+
+            var e2x = new Vector<float>(edge2.X);
+            var e2y = new Vector<float>(edge2.Y);
+            var e2z = new Vector<float>(edge2.Z);
+
+            // pvec = direction x edge2
+            var pvecX = rays.DirY * e2z - rays.DirZ * e2y;
+            var pvecY = rays.DirZ * e2x - rays.DirX * e2z;
+            var pvecZ = rays.DirX * e2y - rays.DirY * e2x;
+
+            var det = e1x * pvecX + e1y * pvecY + e1z * pvecZ;
+
+            var active = Vector.GreaterThanOrEqual(Vector.Abs(det), new Vector<float>(DeterminantEpsilon));
+            if (Vector.EqualsAll(active, Vector<int>.Zero)) return;
+
+            // A lane running parallel to the triangle divides by zero here. It is masked out
+            // already, but the division still happens in its lane, and the Infinity it yields
+            // would come back through the comparisons below as NaN - which compares false
+            // against everything, including the checks meant to keep it out. So the dead lanes
+            // get a harmless denominator instead of one that poisons the arithmetic.
+            var invDet = Vector<float>.One / Vector.ConditionalSelect(active, det, Vector<float>.One);
+
+            var tvecX = rays.OriginX - ax;
+            var tvecY = rays.OriginY - ay;
+            var tvecZ = rays.OriginZ - az;
+
+            var u = (tvecX * pvecX + tvecY * pvecY + tvecZ * pvecZ) * invDet;
+            active &= Vector.GreaterThanOrEqual(u, Vector<float>.Zero) & Vector.LessThanOrEqual(u, Vector<float>.One);
+            if (Vector.EqualsAll(active, Vector<int>.Zero)) return;
+
+            // qvec = tvec x edge1
+            var qvecX = tvecY * e1z - tvecZ * e1y;
+            var qvecY = tvecZ * e1x - tvecX * e1z;
+            var qvecZ = tvecX * e1y - tvecY * e1x;
+
+            var v = (rays.DirX * qvecX + rays.DirY * qvecY + rays.DirZ * qvecZ) * invDet;
+            active &= Vector.GreaterThanOrEqual(v, Vector<float>.Zero) & Vector.LessThanOrEqual(u + v, Vector<float>.One);
+            if (Vector.EqualsAll(active, Vector<int>.Zero)) return;
+
+            var t = (e2x * qvecX + e2y * qvecY + e2z * qvecZ) * invDet;
+
+            // The scalar caller applies this range check after the fact, on the value it got
+            // back. Here it has to happen before the write-back: the ConditionalSelect below is
+            // the only place left where one lane can be spared and another written.
+            active &= Vector.GreaterThan(t, tMin) & Vector.LessThan(t, tBest);
+            if (Vector.EqualsAll(active, Vector<int>.Zero)) return;
+
+            tBest = Vector.ConditionalSelect(active, t, tBest);
+            hitTriangle = Vector.ConditionalSelect(active, new Vector<int>(triIndex), hitTriangle);
         }
 
         // Moller-Trumbore
@@ -298,11 +459,11 @@ namespace RayTracing2._0.SceneObjects.Objects
 
                 // Each barycentric weight is the point's normalised distance to the edge
                 // opposite its vertex, so the smallest of the three tells how close to any
-                // edge we are. It goes to 0 on an edge and to 1 on a vertex.
-                //if (ShowEdges && MathF.Min(alpha, MathF.Min(beta, gamma)) < EdgeWidth)
-                //{
-                //    return new MaterialData(EdgeColor, normal, EdgeParameters);
-                //}
+                //// edge we are. It goes to 0 on an edge and to 1 on a vertex.
+                if (ShowEdges && MathF.Min(alpha, MathF.Min(beta, gamma)) < EdgeWidth)
+                {
+                    return new MaterialData(EdgeColor, normal, EdgeParameters);
+                }
 
                 var ta = _mesh._uvs[ia];
                 var tb = _mesh._uvs[ib];

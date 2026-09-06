@@ -36,8 +36,83 @@ static class Program
             var tileSizes = new int[] { 8, 16, 32 };
             // quick depth sweep: 1,2,4
             var rayDepths = new int[] { 1, 2, 4 };
-            Benchmarker.RunAsync(frameSize, tileSizes, rayDepths, iterations: 3).GetAwaiter().GetResult();
+            // Optional second argument: samples per pixel axis, so the cost of supersampling
+            // can be measured against the same sweep rather than guessed at.
+            var samplesPerPixelAxis = args.Length > 1 && int.TryParse(args[1], out var parsed) ? Math.Max(1, parsed) : 1;
+            Console.WriteLine($"Supersampling: {samplesPerPixelAxis}x{samplesPerPixelAxis}");
+            Benchmarker.RunAsync(frameSize, tileSizes, rayDepths, iterations: 3, samplesPerPixelAxis: samplesPerPixelAxis).GetAwaiter().GetResult();
             Console.WriteLine("Benchmarks completed.");
+            return;
+        }
+
+        // Renders one frame of the whole scene - imported models included, which --bench
+        // deliberately leaves out - and writes it to a PNG. This is the way to look at what
+        // supersampling actually does to the picture, and what it costs.
+        //
+        // Usage: --shot [samplesPerPixelAxis] [width] [height] [output.png] [frames]
+        //
+        // `frames` is how many frames to let the accumulator average before saving. Soft
+        // shadows and ambient occlusion are noisy in any single frame however many samples
+        // per pixel it uses, so a still is worth more frames than pixels: 32 frames at 1 spp
+        // is both cleaner and cheaper than 1 frame at 5x5.
+        if (args != null && args.Length > 0 && args[0] == "--shot")
+        {
+            AllocConsole();
+
+            var samples = args.Length > 1 && int.TryParse(args[1], out var parsedSamples) ? Math.Max(1, parsedSamples) : 1;
+            var width = args.Length > 2 && int.TryParse(args[2], out var parsedWidth) ? parsedWidth : 800;
+            var height = args.Length > 3 && int.TryParse(args[3], out var parsedHeight) ? parsedHeight : 600;
+            var output = args.Length > 4 ? args[4] : $"shot_{samples}x{samples}.png";
+            var frames = args.Length > 5 && int.TryParse(args[5], out var parsedFrames) ? Math.Max(1, parsedFrames) : 1;
+
+            var shotScene = new Scene { SamplesPerPixelAxis = samples };
+
+            var shotModelDir = Path.Combine(AppContext.BaseDirectory, "3dobj", "friren");
+            if (Directory.Exists(shotModelDir))
+            {
+                var shotFiles = new List<string>();
+                shotFiles.AddRange(Directory.EnumerateFiles(shotModelDir, "*.glb"));
+                shotFiles.AddRange(Directory.EnumerateFiles(shotModelDir, "*.gltf"));
+                foreach (var file in shotFiles)
+                {
+                    Console.WriteLine($"Loading model: {file}");
+                    shotScene.LoadModel(file);
+                }
+            }
+
+            var frameSize = new Size(width, height);
+            using var shotBitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+
+            // Warm up: the first frame pays for tiered JIT and for every per-thread buffer the
+            // renderer sets up, and neither belongs in the timing. It also seeds the
+            // accumulator, so the timed run below starts the average from scratch.
+            shotScene.Accumulate = false;
+            shotScene.RenderFrameAsync(frameSize, shotBitmap).GetAwaiter().GetResult();
+            shotScene.Accumulate = frames > 1;
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            var allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+            var collectionsBefore = GC.CollectionCount(0);
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+            for (var frame = 0; frame < frames; frame++)
+            {
+                shotScene.RenderFrameAsync(frameSize, shotBitmap).GetAwaiter().GetResult();
+            }
+
+            stopwatch.Stop();
+            var allocatedMb = (GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore) / (1024.0 * 1024.0);
+            var collections = GC.CollectionCount(0) - collectionsBefore;
+
+            shotBitmap.Save(output, ImageFormat.Png);
+            Console.WriteLine(
+                $"{output}: {width}x{height}, {samples}x{samples} spp, {frames} frame(s), "
+                + $"{stopwatch.Elapsed.TotalMilliseconds:F1} ms total, "
+                + $"{allocatedMb:F1} MB allocated, {collections} gen0 collections"
+            );
             return;
         }
 

@@ -9,7 +9,7 @@ namespace RayTracing2._0
     public static class Benchmarker
     {
         // Writes CSV lines to Benchmarks/benchmarks.csv in solution root
-        public static async Task RunAsync(Size frameSize, int[] tileSizes, int[] rayDepths = null, int iterations = 3, string outputDir = "Benchmarks")
+        public static async Task RunAsync(Size frameSize, int[] tileSizes, int[] rayDepths = null, int iterations = 3, string outputDir = "Benchmarks", int samplesPerPixelAxis = 1)
         {
             Directory.CreateDirectory(outputDir);
             var file = Path.Combine(outputDir, "benchmarks.csv");
@@ -30,6 +30,7 @@ namespace RayTracing2._0
                     var sceneObj = scene.Scene;
                     sceneObj.TileSize = tile;
                     sceneObj.RayDepth = depth;
+                    sceneObj.SamplesPerPixelAxis = samplesPerPixelAxis;
 
                     using var bmp = new Bitmap(frameSize.Width, frameSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
 

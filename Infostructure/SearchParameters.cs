@@ -1,15 +1,17 @@
+using System.Numerics;
+
 namespace RayTracing2._0.Infostructure;
 
-public struct SearchParameters
+public struct SearchParametersPacket
 {
-    public Ray Ray { get; }
+    public RayPacket Rays { get; }
 
-    public float MinRayLengthCoefficient { get; }
-    public float MaxRayCoefficient { get; }
+    public Vector<float> MinRayLengthCoefficient { get; }
+    public Vector<float> MaxRayCoefficient { get; }
 
-    public SearchParameters(Ray ray, float minRayLengthCoefficient = 0.001f, float maxRayCoefficient = float.PositiveInfinity)
+    public SearchParametersPacket(RayPacket rays, Vector<float> minRayLengthCoefficient, Vector<float> maxRayCoefficient)
     {
-        Ray = ray;
+        Rays = rays;
         MinRayLengthCoefficient = minRayLengthCoefficient;
         MaxRayCoefficient = maxRayCoefficient;
     }

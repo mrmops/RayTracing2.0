@@ -11,6 +11,18 @@
     <SupportedOSPlatformVersion>7.0</SupportedOSPlatformVersion>
     <!-- TargetPlatformVersion left to SDK defaults; SupportedOSPlatformVersion set to match SDK default to avoid validation errors -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <!--
+      Rendering runs on every core at once and allocates from all of them. The workstation
+      collector this defaults to keeps a single heap, so those threads contend for one
+      allocation context and every gen0 collection stops all of them; the server collector
+      gives each core its own heap and its own collector thread.
+
+      Background collection stays on: it is what keeps the gen2 pauses off the frame time,
+      which matters more here than raw throughput because the frames are what is being looked
+      at while they accumulate.
+    -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Test|AnyCPU'">
     <DebugSymbols>true</DebugSymbols>
@@ -28,6 +40,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.CSharp" Version="4.7.0" />
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.23.0" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.0.1" />
     <PackageReference Include="AssimpNet" Version="5.0.0-beta1" />
     <PackageReference Include="System.Data.DataSetExtensions" Version="4.5.0" />

@@ -1,6 +1,7 @@
+using Assimp;
+using RayTracing2._0.Infostructure;
 using System;
 using System.Numerics;
-using RayTracing2._0.Infostructure;
 
 namespace RayTracing2._0.Infostructure
 {
@@ -54,6 +55,35 @@ namespace RayTracing2._0.Infostructure
             if (tMax <= tMin) return false;
 
             return true;
+        }
+
+        // The slab test for a whole packet: gives back the lane mask of rays whose remaining
+        // [tMin, tMax] interval still overlaps the box. A mask, not a bool, because the lanes
+        // disagree - the caller drops the node only once the mask comes back empty, since one
+        // lane still wanting the node is enough to make the whole packet descend into it.
+        //
+        // The scalar version swaps the near and far plane when a direction component is
+        // negative. That branch cannot be taken per lane, so this takes the min and the max of
+        // the pair instead: same answer, no branch, and the +-Infinity that a zero direction
+        // component produces orders correctly on its own.
+        internal Vector<int> IntersectPacket(in RayPacket rays, Vector<float> tMin, Vector<float> tMax)
+        {
+            var t0x = (new Vector<float>(Min.X) - rays.OriginX) * rays.InvDirX;
+            var t1x = (new Vector<float>(Max.X) - rays.OriginX) * rays.InvDirX;
+            tMin = Vector.Max(tMin, Vector.Min(t0x, t1x));
+            tMax = Vector.Min(tMax, Vector.Max(t0x, t1x));
+
+            var t0y = (new Vector<float>(Min.Y) - rays.OriginY) * rays.InvDirY;
+            var t1y = (new Vector<float>(Max.Y) - rays.OriginY) * rays.InvDirY;
+            tMin = Vector.Max(tMin, Vector.Min(t0y, t1y));
+            tMax = Vector.Min(tMax, Vector.Max(t0y, t1y));
+
+            var t0z = (new Vector<float>(Min.Z) - rays.OriginZ) * rays.InvDirZ;
+            var t1z = (new Vector<float>(Max.Z) - rays.OriginZ) * rays.InvDirZ;
+            tMin = Vector.Max(tMin, Vector.Min(t0z, t1z));
+            tMax = Vector.Min(tMax, Vector.Max(t0z, t1z));
+
+            return Vector.GreaterThan(tMax, tMin);
         }
     }
 }

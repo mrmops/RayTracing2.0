@@ -113,6 +113,10 @@ public partial class Form1 : Form
             {
                 pictureBox.Image = frontBuffer;
                 pictureBox.Invalidate();
+
+                // The accumulated frame count is what says whether the image on screen is still
+                // converging, so it has to be updated every frame rather than on a key press.
+                label1.Text = CameraStatus();
             }));
 
             // small yield to UI thread
@@ -182,8 +186,27 @@ public partial class Form1 : Form
 
     private void pictureBox_Click(object sender, EventArgs e) => pictureBox.Focus();
 
+    private string CameraStatus() =>
+        $"Camera Position: {_scene.CameraPosition.X:F2}, {_scene.CameraPosition.Y:F2}, {_scene.CameraPosition.Z:F2}"
+        + $" | SSAA {_scene.SamplesPerPixelAxis}x{_scene.SamplesPerPixelAxis}"
+        + $" | frames {_scene.AccumulatedFrames}";
+
     private void NavigateCamera(object? sender, KeyEventArgs e)
     {
+        switch (e.KeyCode)
+        {
+            // Supersampling costs the square of the grid size, so it is worth being able to
+            // drop back to 1 to move the camera and turn it up again once the shot is framed.
+            case Keys.D1:
+            case Keys.D2:
+            case Keys.D3:
+            case Keys.D4:
+                {
+                    _scene.SamplesPerPixelAxis = e.KeyCode - Keys.D0;
+                    break;
+                }
+        }
+
         if (!_navigate)
             return;
 
@@ -225,7 +248,7 @@ public partial class Form1 : Form
                 }
         }
 
-        label1.Text = $"Camera Position: {_scene.CameraPosition.X:F2}, {_scene.CameraPosition.Y:F2}, {_scene.CameraPosition.Z:F2}";
+        label1.Text = CameraStatus();
         label1.Invalidate();
     }
 
