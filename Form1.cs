@@ -1,10 +1,12 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Windows.Forms;
+using RayTracing2._0.SceneObjects.Objects;
+using Silk.NET.Vulkan;
 using Timer = System.Windows.Forms.Timer;
 
 namespace RayTracing2._0;
@@ -21,9 +23,11 @@ public partial class Form1 : Form
     public Form1()
     {
         InitializeComponent();
-        pictureBox.KeyDown += NavigateCamera;
-        pictureBox.MouseMove += RotateCamera;
-        pictureBox.MouseClick += ToggleIsNavigation;
+        _vulkanPanel.KeyDown += NavigateCamera;
+        _vulkanPanel.MouseMove += RotateCamera;
+        _vulkanPanel.MouseClick += ToggleIsNavigation;
+        // Панель рендера занимает всё окно и в z-order лежит выше метки — вытаскиваем метку наверх.
+        label1.BringToFront();
         Size = new Size(200, 200);
 
         // On shown: import models from output 3dobj/friren folder (if present) on background thread, then start render thread
@@ -32,7 +36,7 @@ public partial class Form1 : Form
             try
             {
                 var baseDir = AppContext.BaseDirectory;
-                var modelDir = System.IO.Path.Combine(baseDir, "3dobj", "friren");
+                var modelDir = System.IO.Path.Combine(baseDir, "3dobj", Utils.ModelImporter.DefaultModelDirectory);
                 if (System.IO.Directory.Exists(modelDir))
                 {
                     var files = new List<string>();
@@ -55,8 +59,38 @@ public partial class Form1 : Form
 
 
             _scene.DumpStats();
-            new Thread(UpdateFrame) { IsBackground = true }.Start();
+
+            // Сцена выгружается на GPU один раз; дальше каждый кадр уходит только камера.
+            _vulkanPanel.SetScene(_scene.ExportGpuScene());
+            new Thread(RenderGpuLoop) { IsBackground = true }.Start();
         };
+    }
+
+    private void RenderGpuLoop()
+    {
+        var frames = 0;
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        while (true)
+        {
+            try
+            {
+                _vulkanPanel.RenderFrame(_scene.CameraPosition, _scene.RotationMatrix, _scene.SamplesPerPixelAxis);
+
+                // Метка статуса обновляется раз в 30 кадров: каждый кадр — слишком частый
+                // Invoke для UI-потока.
+                if (++frames % 30 == 0 && IsHandleCreated)
+                {
+                    var fps = frames / stopwatch.Elapsed.TotalSeconds;
+                    BeginInvoke((Action)(() => label1.Text = $"{CameraStatus()} | GPU {fps:F0} fps"));
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Vulkan render error: {ex.Message}");
+                Thread.Sleep(500);
+            }
+        }
     }
 
     public async void UpdateFrame()
@@ -145,7 +179,7 @@ public partial class Form1 : Form
         _navigate = !_navigate;
         if (_navigate)
         {
-            Point leftTop = pictureBox.PointToScreen(new Point(pictureBox.Width / 2, pictureBox.Height / 2));
+            Point leftTop = _vulkanPanel.PointToScreen(new Point(_vulkanPanel.Width / 2, _vulkanPanel.Height / 2));
             Cursor.Position = leftTop;
             Cursor.Hide();
         }
@@ -164,8 +198,8 @@ public partial class Form1 : Form
 
         var d = Math.PI / 180;
 
-        var pictureBoxWidthCenter = pictureBox.Width / 2;
-        var pictureBoxHeightCenter = pictureBox.Height / 2;
+        var pictureBoxWidthCenter = _vulkanPanel.Width / 2;
+        var pictureBoxHeightCenter = _vulkanPanel.Height / 2;
 
         _angleY += e.X - pictureBoxWidthCenter;
         _angleX += e.Y - pictureBoxHeightCenter;
@@ -180,7 +214,7 @@ public partial class Form1 : Form
         _scene.RotationMatrix = rotationMatrix;
 
 
-        Point leftTop = pictureBox.PointToScreen(new Point(pictureBoxWidthCenter, pictureBoxHeightCenter));
+        Point leftTop = _vulkanPanel.PointToScreen(new Point(pictureBoxWidthCenter, pictureBoxHeightCenter));
         Cursor.Position = leftTop;
     }
 
@@ -205,12 +239,17 @@ public partial class Form1 : Form
                     _scene.SamplesPerPixelAxis = e.KeyCode - Keys.D0;
                     break;
                 }
+            case Keys.E:
+                {
+                    MeshObject.ShowEdges = !MeshObject.ShowEdges;
+                    break;
+                }
         }
 
         if (!_navigate)
             return;
 
-        var d = 0.2f;
+        var d = 0.02f;
         var camera = _scene.CameraPosition;
         switch (e.KeyCode)
         {

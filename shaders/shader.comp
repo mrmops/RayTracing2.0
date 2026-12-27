@@ -1,0 +1,877 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Одна workgroup — плитка 8x8 пикселей; dispatch вызывается с сеткой ceil(w/8) x ceil(h/8).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// binding 0 — «холст», в который шейдер пишет цвета пикселей.
+layout(rgba8, binding = 0) uniform image2D outImage;
+
+// binding 8 — float-буфер накопления: сумма линейных HDR-цветов по кадрам, пока камера
+// стоит на месте. Выводится скользящее среднее; сбрасывается со стороны CPU через
+// accumulatedCount == 0 при любом изменении кадра.
+layout(rgba32f, binding = 8) uniform image2D accumImage;
+
+// binding 1 — камера. Разметка обязана совпадать с GpuCamera в C# (std140):
+// mat4 (64 байта), vec4 (16 байт), скаляры по 4 байта; vec3 занимает свой слот,
+// samplesPerAxis сидит в его хвосте, дальше — компактный ряд скаляров.
+layout(binding = 1) uniform CameraData
+{
+    mat4 rotation;
+    vec4 position;
+    int sphereCount;
+    int triangleCount;
+    int lightCount;
+    float edgeWidth;
+    vec3 edgeColor;
+    int samplesPerAxis;
+    int aoSamples;
+    float aoRadius;
+    int shadowSamples;
+    int accumulatedCount;
+    int frameSeed;
+    float exposure;
+    float ambientIntensity;
+} camera;
+
+// Разметка обязана совпадать с GpuSphere в C# (std430): vec3 занимает слот в 16 байт,
+// поэтому за каждым vec3 следует float-поле, добивающее слот.
+struct GpuSphere
+{
+    vec3 center;
+    float radius;
+    vec3 color;
+    float reflect;
+    float specular;
+    float refractive;
+    float absorption;
+    float pad;
+};
+
+// Разметка обязана совпадать с GpuMaterial в C# (std430). Индексы текстур — в массив
+// textures ниже; -1 — текстуры нет, берётся плоское значение из полей выше.
+struct GpuMaterial
+{
+    vec3 color;
+    float reflect;
+    float specular;
+    float refractive;
+    float absorption;
+    float alphaCutoff;
+    int colorTexture;
+    int normalTexture;
+    int paramsTexture;
+    // 1 — alphaMode BLEND (дробная прозрачность), 0 — бинарный cutout.
+    float blend;
+};
+
+// Разметка обязана совпадать с GpuTriangle в C# (std430): позиции, нормали и UV трёх
+// вершин. UV разложены по float-слотам: u — после позиций, v — после нормалей.
+struct GpuTriangle
+{
+    vec3 v0;
+    float u0;
+    vec3 v1;
+    float u1;
+    vec3 v2;
+    float u2;
+    vec3 n0;
+    float tv0;
+    vec3 n1;
+    float tv1;
+    vec3 n2;
+    float tv2;
+    int materialIndex;
+    float p6;
+    float p7;
+    float p8;
+};
+
+// Разметка обязана совпадать с GpuBvhNode в C# (std430).
+// Внутренний узел: childA/childB — индексы дочерних узлов.
+// Лист: childA — первый треугольник, childB = -(количество) - 1 (отрицательный — признак листа).
+struct GpuBvhNode
+{
+    vec3 boundsMin;
+    int childA;
+    vec3 boundsMax;
+    int childB;
+};
+
+// Разметка обязана совпадать с GpuLight в C# (std430).
+// type: 0 — точечный (positionOrDirection — позиция, затухание 1/d²),
+//       1 — направленный (positionOrDirection — направление К источнику).
+struct GpuLight
+{
+    vec3 positionOrDirection;
+    int type;
+    vec3 color;
+    float intensity;
+    float radius;
+    float p0;
+    float p1;
+    float p2;
+};
+
+// binding 2 — сферы, 3..5 — треугольники, BVH и материалы, 7 — свет. Выгружаются из C#.
+layout(std430, binding = 2) readonly buffer SphereBuffer
+{
+    GpuSphere spheres[];
+} sphereBuffer;
+
+layout(std430, binding = 3) readonly buffer TriangleBuffer
+{
+    GpuTriangle triangles[];
+} triangleBuffer;
+
+layout(std430, binding = 4) readonly buffer NodeBuffer
+{
+    GpuBvhNode nodes[];
+} nodeBuffer;
+
+layout(std430, binding = 5) readonly buffer MaterialBuffer
+{
+    GpuMaterial materials[];
+} materialBuffer;
+
+// binding 6 — все текстуры сцены одним массивом. Индекс приходит из материала и
+// различается у соседних пикселей, поэтому nonuniformEXT. Размер массива обязан
+// совпадать с MaxTextures в VulkanRenderPanel. Пустые слоты заполнены фолбэком 1x1.
+const int MaxTextures = 64;
+layout(binding = 6) uniform sampler2D textures[MaxTextures];
+
+layout(std430, binding = 7) readonly buffer LightBuffer
+{
+    GpuLight lights[];
+} lightBuffer;
+
+const vec3 SkyColor = vec3(0.53, 0.81, 0.92);
+const float Epsilon = 0.001;
+const float Pi = 3.14159265359;
+
+// Тон-маппинг как в CPU-рендерере (VecColor): кривая ACES (фит Стивена Хилла),
+// кусочный sRGB-энкод. Экспозиция приходит из UBO (GlobalLightningParameters.Exposure).
+const float AcesA = 2.51;
+const float AcesB = 0.03;
+const float AcesC = 2.43;
+const float AcesD = 0.59;
+const float AcesE = 0.14;
+
+// Диапазоны декодирования текстуры параметров — как в TextureMaterial на CPU.
+const float MinSpecularExponent = 2.0;
+const float MaxSpecularExponent = 512.0;
+
+// Стек обхода BVH живёт в локальной памяти потока; глубина дерева над миллионом
+// треугольников — пара десятков, запас четырёхкратный.
+const int BvhStackSize = 64;
+
+// Возвращает t ближайшего пересечения или -1. Луч считается нормализованным.
+float IntersectSphere(vec3 ro, vec3 rd, vec3 center, float radius)
+{
+    vec3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    float h = b * b - c;
+    if (h < 0.0) return -1.0;
+    h = sqrt(h);
+    float t = -b - h;
+    if (t < Epsilon) t = -b + h;
+    if (t < Epsilon) return -1.0;
+    return t;
+}
+
+// Мёллер—Транборе. Возвращает t или -1, барицентрические координаты (u, v) — для
+// интерполяции нормалей и UV при шейдинге.
+float IntersectTriangle(int triIndex, vec3 ro, vec3 rd, out vec2 bary)
+{
+    GpuTriangle tri = triangleBuffer.triangles[triIndex];
+
+    vec3 edge1 = tri.v1 - tri.v0;
+    vec3 edge2 = tri.v2 - tri.v0;
+
+    vec3 pvec = cross(rd, edge2);
+    float det = dot(edge1, pvec);
+    if (abs(det) < 1e-8) return -1.0;
+
+    float invDet = 1.0 / det;
+    vec3 tvec = ro - tri.v0;
+    float u = dot(tvec, pvec) * invDet;
+    if (u < 0.0 || u > 1.0) return -1.0;
+
+    vec3 qvec = cross(tvec, edge1);
+    float v = dot(rd, qvec) * invDet;
+    if (v < 0.0 || u + v > 1.0) return -1.0;
+
+    float t = dot(edge2, qvec) * invDet;
+    if (t < Epsilon) return -1.0;
+
+    bary = vec2(u, v);
+    return t;
+}
+
+// Классический slab-тест AABB. invDir считается один раз на луч у вызывающего.
+bool IntersectBounds(vec3 ro, vec3 invDir, vec3 boundsMin, vec3 boundsMax, float maxT)
+{
+    vec3 t0 = (boundsMin - ro) * invDir;
+    vec3 t1 = (boundsMax - ro) * invDir;
+    vec3 tMin = min(t0, t1);
+    vec3 tMax = max(t0, t1);
+    float tNear = max(max(tMin.x, tMin.y), tMin.z);
+    float tFar = min(min(tMax.x, tMax.y), tMax.z);
+    return tNear <= tFar && tFar > 0.0 && tNear < maxT;
+}
+
+// Альфа карты цвета в точке попадания. Сэмплинг строго с LOD 0: texture() с неявными
+// производными внутри дивергентного обхода BVH получает мусорный mip (потоки квада
+// выходят из цикла в разное время), а размытый мип усредняет альфу — волосяная
+// карточка проходила порог целиком и отбрасывала сплошную прямоугольную тень.
+// Cutout обязан оцениваться по полному разрешению текстуры (так же работает
+// alphaMode MASK в glTF).
+float AlphaAt(GpuTriangle tri, GpuMaterial mat, vec2 bary)
+{
+    float w = 1.0 - bary.x - bary.y;
+    vec2 uv = (vec2(tri.u0, tri.tv0) * w + vec2(tri.u1, tri.tv1) * bary.x
+             + vec2(tri.u2, tri.tv2) * bary.y) * 0.5 + 0.5;
+    return textureLod(textures[nonuniformEXT(mat.colorTexture)], uv, 0.0).a;
+}
+
+// Alpha-test для карточек с вырезной альфой (волосы, ресницы): попадание в тексел с
+// альфой ниже порога считается промахом. Без него частично прозрачные треугольники
+// рисуются заполненными прямоугольниками. Проверка идёт только по материалам с
+// alphaCutoff >= 0, остальные треугольники не платят за лишний сэмпл.
+// BLEND-материалы отбраковываются только в полностью пустых текселах: их дробную
+// прозрачность обрабатывают Trace (сквозной луч) и ShadowVisibility.
+bool TriangleTransparent(int triIndex, vec2 bary)
+{
+    GpuTriangle tri = triangleBuffer.triangles[triIndex];
+    GpuMaterial mat = materialBuffer.materials[tri.materialIndex];
+    if (mat.alphaCutoff < 0.0 || mat.colorTexture < 0) return false;
+
+    float alpha = AlphaAt(tri, mat, bary);
+    if (mat.blend > 0.5) return alpha < 0.003;
+    return alpha < mat.alphaCutoff;
+}
+
+// Ближайший треугольник по всей сцене через BVH. Возвращает t или -1.
+float TraceTriangles(vec3 ro, vec3 rd, float maxT, out int outTri, out vec2 outBary)
+{
+    vec3 invDir = 1.0 / rd;
+
+    int stack[BvhStackSize];
+    int top = 0;
+    stack[top++] = 0;
+
+    float best = maxT;
+    outTri = -1;
+
+    while (top > 0)
+    {
+        GpuBvhNode node = nodeBuffer.nodes[stack[--top]];
+
+        if (!IntersectBounds(ro, invDir, node.boundsMin, node.boundsMax, best)) continue;
+
+        if (node.childB < 0)
+        {
+            int start = node.childA;
+            int count = -node.childB - 1;
+            for (int i = start; i < start + count; i++)
+            {
+                vec2 bary;
+                float t = IntersectTriangle(i, ro, rd, bary);
+                if (t > 0.0 && t < best && !TriangleTransparent(i, bary))
+                {
+                    best = t;
+                    outTri = i;
+                    outBary = bary;
+                }
+            }
+        }
+        else
+        {
+            stack[top++] = node.childA;
+            stack[top++] = node.childB;
+        }
+    }
+
+    if (outTri < 0) return -1.0;
+    return best;
+}
+
+// Теневой луч: сколько света доходит от точки до источника, поканально. Непрозрачная
+// геометрия глушит луч в ноль; стекло и полупрозрачные поверхности ослабляют и
+// тонируют (albedo * доля transmission за каждое пересечение — тени сквозь стекло
+// цветные); BLEND-карточки волос пропускают свою прозрачную долю (1 - alpha), и тень
+// причёски получается «расчёсанной». Луч идёт от пересечения к пересечению, пока
+// пропускание не станет пренебрежимым.
+vec3 ShadowVisibility(vec3 ro, vec3 rd, float maxT)
+{
+    vec3 visibility = vec3(1.0);
+    vec3 origin = ro;
+    float remaining = maxT;
+
+    for (int k = 0; k < 8; k++)
+    {
+        float bestT = remaining;
+        int bestSphere = -1;
+        for (int i = 0; i < camera.sphereCount; i++)
+        {
+            float t = IntersectSphere(origin, rd, sphereBuffer.spheres[i].center, sphereBuffer.spheres[i].radius);
+            if (t > 0.0 && t < bestT)
+            {
+                bestT = t;
+                bestSphere = i;
+            }
+        }
+
+        int tri = -1;
+        vec2 bary = vec2(0.0);
+        if (camera.triangleCount > 0)
+        {
+            float t = TraceTriangles(origin, rd, bestT, tri, bary);
+            if (t > 0.0) bestT = t;
+        }
+
+        if (bestSphere < 0 && tri < 0) break;
+
+        vec3 transmit;
+        if (bestSphere >= 0)
+        {
+            GpuSphere s = sphereBuffer.spheres[bestSphere];
+            transmit = s.color * (1.0 - clamp(s.absorption, 0.0, 1.0));
+        }
+        else
+        {
+            GpuTriangle hit = triangleBuffer.triangles[tri];
+            GpuMaterial mat = materialBuffer.materials[hit.materialIndex];
+
+            if (mat.blend > 0.5)
+            {
+                // BLEND: карточка закрывает долю alpha луча, остальное проходит.
+                float alpha = mat.colorTexture >= 0 ? AlphaAt(hit, mat, bary) : 1.0;
+                transmit = vec3(1.0 - alpha);
+            }
+            else
+            {
+                vec3 albedo = mat.color;
+                float absorption = mat.absorption;
+                if (mat.paramsTexture >= 0)
+                {
+                    float w = 1.0 - bary.x - bary.y;
+                    vec2 uv = (vec2(hit.u0, hit.tv0) * w + vec2(hit.u1, hit.tv1) * bary.x
+                             + vec2(hit.u2, hit.tv2) * bary.y) * 0.5 + 0.5;
+                    vec4 parameters = textureLod(textures[nonuniformEXT(mat.paramsTexture)], uv, 0.0);
+                    absorption = parameters.a;
+                    if (mat.colorTexture >= 0)
+                    {
+                        albedo = textureLod(textures[nonuniformEXT(mat.colorTexture)], uv, 0.0).rgb;
+                    }
+                }
+                transmit = albedo * (1.0 - clamp(absorption, 0.0, 1.0));
+            }
+        }
+
+        visibility *= transmit;
+        if (max(visibility.x, max(visibility.y, visibility.z)) < 0.02) return vec3(0.0);
+
+        float advance = bestT + Epsilon;
+        origin += rd * advance;
+        remaining -= advance;
+        if (remaining <= 0.0) break;
+    }
+
+    return visibility;
+}
+
+// --- RNG: хеш-счётчик. Сид смешивает пиксель, номер кадра и глубину рекурсии, поэтому
+// при накоплении кадров каждый кадр задаёт другие сэмплы и среднее сходится (как
+// накопление в CPU-рендерере), а не повторяет один и тот же шум.
+uint HashUint(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+float Rand01(inout uint state)
+{
+    state = HashUint(state);
+    return float(state) * (1.0 / 4294967296.0);
+}
+
+// Равномерно в единичном шаре (отбраковка), как NextInUnitSphere на CPU.
+vec3 RandomInUnitSphere(inout uint state)
+{
+    for (int i = 0; i < 8; i++)
+    {
+        vec3 p = vec3(Rand01(state), Rand01(state), Rand01(state)) * 2.0 - 1.0;
+        if (dot(p, p) <= 1.0) return p;
+    }
+    return vec3(0.0);
+}
+
+// Ambient occlusion, как GetAmbientVisibility на CPU: normal + случайная точка шара даёт
+// косинус-взвешенное направление, открытая доля полусферы масштабирует фоновый член.
+// Число сэмплов приходит параметром: вторичные лучи работают на урезанном бюджете.
+float AmbientVisibility(vec3 point, vec3 normal, vec3 offsetNormal, int samples, inout uint seed)
+{
+    if (samples <= 0) return 1.0;
+
+    float open = 0.0;
+    for (int i = 0; i < samples; i++)
+    {
+        vec3 dir = normal + RandomInUnitSphere(seed);
+        if (dot(dir, dir) < 1e-8) dir = normal;
+        // Средняя по каналам прозрачность пути: стекло и волосы приглушают AO,
+        // а не обнуляют его.
+        vec3 v = ShadowVisibility(point + offsetNormal * Epsilon, normalize(dir), camera.aoRadius);
+        open += (v.x + v.y + v.z) * (1.0 / 3.0);
+    }
+
+    return open / float(samples);
+}
+
+// Прямое освещение точки: диффуз (сюда же входит фоновый член) и блик по Фонгу —
+// та же модель, что в FindDiffusedAndPrimaryLight на CPU. Блик не модулируется
+// цветом поверхности: он отскакивает, не входя в материал.
+// offsetNormal — геометрическая нормаль (грани/сферы): теневой луч сдвигается вдоль
+// неё, а не вдоль сглаженной шейдинговой. Сглаженная (особенно после normal map) может
+// заваливаться под поверхность — и тогда сдвиг загонял начало луча ПОД геометрию:
+// луч встречал собственную поверхность в t = Epsilon/cos, что больше Epsilon почти
+// под любым углом — стены затеняли сами себя, меш покрывался акне-шумом. Без сдвига
+// обратная беда: из-за ошибок float точка лежит чуть ВНУТРИ гладкой сферы, и луч
+// вдоль её терминатора пересекает её же на выходе — акне на сферах.
+void ComputeLighting(vec3 point, vec3 normal, vec3 offsetNormal, vec3 viewDir, float specularExponent,
+    bool fullDetail, inout uint seed, out vec3 diffuse, out vec3 specular)
+{
+    // Вторичные лучи (отражения/преломления) работают на урезанном бюджете сэмплов:
+    // их вклад в пиксель и так умножается на веса ветки, а лишние теневые/AO-лучи
+    // в каждом попадании стека — главный множитель стоимости кадра.
+    int aoSamples = fullDetail ? camera.aoSamples : min(camera.aoSamples, 1);
+    int shadowSamples = fullDetail ? camera.shadowSamples : min(camera.shadowSamples, 1);
+
+    // Фоновый член больше не плоский: он умножается на долю открытого неба (AO),
+    // иначе щели и складки светились бы как открытая поверхность.
+    diffuse = vec3(camera.ambientIntensity * AmbientVisibility(point, normal, offsetNormal, aoSamples, seed));
+    specular = vec3(0.0);
+
+    float normalization = (specularExponent + 2.0) * (0.5 / Pi);
+
+    for (int i = 0; i < camera.lightCount; i++)
+    {
+        GpuLight light = lightBuffer.lights[i];
+
+        vec3 toLight;
+        float maxT;
+        float attenuation;
+        if (light.type == 0)
+        {
+            vec3 delta = light.positionOrDirection - point;
+            float dist = length(delta);
+            toLight = delta / dist;
+            maxT = dist;
+            // Кламп как на CPU (PointLight.GetAttenuation): поверхность почти внутри
+            // источника иначе делит на ~0 и взрывает кадр до бесконечности.
+            attenuation = 1.0 / max(dist * dist, 1e-3);
+        }
+        else
+        {
+            toLight = normalize(light.positionOrDirection);
+            maxT = 1e5;
+            attenuation = 1.0;
+        }
+
+        float cos = dot(normal, toLight);
+        if (cos <= 0.0) continue;
+
+        // Теневые лучи стартуют со сдвигом вдоль ГЕОМЕТРИЧЕСКОЙ нормали (см. комментарий
+        // к ComputeLighting выше): так начало луча остаётся строго над поверхностью
+        // независимо от сглаживания и карт нормалей.
+        vec3 shadowOrigin = point + offsetNormal * Epsilon;
+
+        // Мягкие тени, как GetLightVisibility на CPU: у источника с radius > 0 целимся
+        // не в центр, а в случайные точки по его объёму; доля дошедших лучей — это и
+        // есть полутень. Шейдинг (cos и блик) при этом считается по центру источника.
+        // Видимость поканальная: стекло и волосы пропускают и тонируют часть света.
+        vec3 visibility = vec3(1.0);
+        int samples = light.radius > 0.0 ? max(shadowSamples, 1) : 1;
+        if (samples == 1)
+        {
+            visibility = ShadowVisibility(shadowOrigin, toLight, maxT);
+        }
+        else
+        {
+            vec3 open = vec3(0.0);
+            for (int s = 0; s < samples; s++)
+            {
+                vec3 jitter = RandomInUnitSphere(seed);
+                vec3 sampleDir;
+                float sampleMaxT;
+                if (light.type == 0)
+                {
+                    // Точечный: цель — случайная точка шара вокруг позиции источника.
+                    vec3 delta = (light.positionOrDirection + jitter * light.radius) - shadowOrigin;
+                    sampleMaxT = length(delta);
+                    sampleDir = delta / sampleMaxT;
+                }
+                else
+                {
+                    // Направленный: radius читается как угловой размер (как на CPU) —
+                    // разброс масштабируется длиной вектора направления.
+                    float spread = length(light.positionOrDirection) * light.radius;
+                    sampleDir = normalize(light.positionOrDirection + jitter * spread);
+                    sampleMaxT = maxT;
+                }
+                open += ShadowVisibility(shadowOrigin, sampleDir, sampleMaxT);
+            }
+            visibility = open / float(samples);
+        }
+        if (max(visibility.x, max(visibility.y, visibility.z)) <= 0.0) continue;
+
+        vec3 radiance = light.color * (light.intensity * attenuation * visibility);
+        diffuse += radiance * cos;
+
+        vec3 mirrorDir = 2.0 * cos * normal - toLight;
+        float specularCos = dot(mirrorDir, viewDir);
+        if (specularCos > 0.0)
+        {
+            specular += radiance * (cos * normalization * pow(specularCos, specularExponent));
+        }
+    }
+}
+
+// Произвольный вектор, перпендикулярный нормали — как ArbitraryPerpendicular на CPU.
+vec3 ArbitraryPerpendicular(vec3 normal)
+{
+    vec3 axis = abs(normal.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+    return normalize(cross(normal, axis));
+}
+
+// TBN-фрейм и поворот сэмпла normal map в мировое пространство.
+// Повторяет TangentBasis.FromTriangle из CPU-кода, включая Gram-Schmidt и учёт
+// зеркальных UV-островов.
+vec3 PerturbNormal(vec3 normal, GpuTriangle tri, vec2 uv0, vec2 uv1, vec2 uv2, vec2 texUv, int normalTexture)
+{
+    vec3 sample3 = texture(textures[nonuniformEXT(normalTexture)], texUv).xyz;
+    vec3 tangentNormal = sample3 * 2.0 - 1.0;
+
+    vec3 edgeAb = tri.v1 - tri.v0;
+    vec3 edgeAc = tri.v2 - tri.v0;
+    vec2 uvAb = uv1 - uv0;
+    vec2 uvAc = uv2 - uv0;
+    float det = uvAb.x * uvAc.y - uvAc.x * uvAb.y;
+
+    vec3 tangent;
+    if (abs(det) < 1e-12)
+    {
+        // Вырожденные UV: касательная не определена, берём произвольную, как на CPU.
+        tangent = ArbitraryPerpendicular(normal);
+        vec3 bitangent0 = cross(normal, tangent);
+        return normalize(tangent * tangentNormal.x + bitangent0 * tangentNormal.y + normal * tangentNormal.z);
+    }
+
+    tangent = (edgeAb * uvAc.y - edgeAc * uvAb.y) / det;
+    tangent -= normal * dot(normal, tangent);
+    tangent = dot(tangent, tangent) > 1e-12 ? normalize(tangent) : ArbitraryPerpendicular(normal);
+
+    vec3 bitangent = cross(normal, tangent);
+    vec3 uvBitangent = (edgeAc * uvAb.x - edgeAb * uvAc.x) / det;
+    if (dot(bitangent, uvBitangent) < 0.0) bitangent = -bitangent;
+
+    return normalize(tangent * tangentNormal.x + bitangent * tangentNormal.y + normal * tangentNormal.z);
+}
+
+// Приближение Шлика к уравнениям Френеля: доля света, которую диэлектрик отражает,
+// а не пропускает, как функция угла падения. Как SchlickReflectance на CPU.
+float SchlickReflectance(float cosTheta, float refractiveIndex)
+{
+    float r0 = (1.0 - refractiveIndex) / (1.0 + refractiveIndex);
+    r0 *= r0;
+    float g = 1.0 - cosTheta;
+    float g2 = g * g;
+    return r0 + (1.0 - r0) * g2 * g2 * g;
+}
+
+// Один сегмент луча в явном стеке: отражение и преломление оба должны продолжиться,
+// а рекурсии в GLSL нет. filterColor/filterAbsorption — для луча, идущего ВНУТРИ
+// преломляющего материала: то, что он увидит, тонируется цветом материала и Беровским
+// затуханием по пройденной внутри длине, как FindRefractedLight на CPU.
+struct Bounce
+{
+    vec3 ro;
+    vec3 rd;
+    vec3 weight;
+    vec3 filterColor;
+    float filterAbsorption;
+};
+
+const int BounceStackSize = 8;
+const int MaxTraceIterations = 24;
+
+vec3 Trace(vec3 ro, vec3 rd)
+{
+    Bounce stack[BounceStackSize];
+    int sp = 0;
+    stack[sp++] = Bounce(ro, rd, vec3(1.0), vec3(1.0), 0.0);
+
+    vec3 result = vec3(0.0);
+    int iterations = 0;
+
+    while (sp > 0 && iterations++ < MaxTraceIterations)
+    {
+        Bounce ray = stack[--sp];
+
+        float bestT = 1e30;
+        int bestSphere = -1;
+        int bestTriangle = -1;
+        vec2 bestBary = vec2(0.0);
+
+        for (int i = 0; i < camera.sphereCount; i++)
+        {
+            float t = IntersectSphere(ray.ro, ray.rd, sphereBuffer.spheres[i].center, sphereBuffer.spheres[i].radius);
+            if (t > 0.0 && t < bestT)
+            {
+                bestT = t;
+                bestSphere = i;
+                bestTriangle = -1;
+            }
+        }
+
+        if (camera.triangleCount > 0)
+        {
+            vec2 bary;
+            int triIndex;
+            float t = TraceTriangles(ray.ro, ray.rd, bestT, triIndex, bary);
+            if (t > 0.0 && t < bestT)
+            {
+                bestT = t;
+                bestTriangle = triIndex;
+                bestBary = bary;
+                bestSphere = -1;
+            }
+        }
+
+        // Для луча внутри стекла: тонировка цветом материала и Беровское затухание по
+        // длине пути внутри. У промаха пути нет — только тонировка, как на CPU.
+        vec3 effectiveWeight = ray.weight * ray.filterColor;
+
+        if (bestSphere < 0 && bestTriangle < 0)
+        {
+            result += effectiveWeight * SkyColor;
+            continue;
+        }
+
+        effectiveWeight *= exp(-ray.filterAbsorption * bestT);
+
+        vec3 point = ray.ro + ray.rd * bestT;
+        vec3 normal;
+        // Геометрическая нормаль — для сдвига теневых/вторичных лучей (см. ComputeLighting).
+        // У сферы совпадает с шейдинговой, у треугольника — нормаль грани.
+        vec3 offsetNormal;
+        vec3 albedo;
+        float reflectCoef;
+        float specularExp;
+        float absorption;
+        float refractive;
+
+        if (bestSphere >= 0)
+        {
+            GpuSphere s = sphereBuffer.spheres[bestSphere];
+            normal = normalize(point - s.center);
+            offsetNormal = normal;
+            albedo = s.color;
+            reflectCoef = s.reflect;
+            specularExp = s.specular;
+            absorption = s.absorption;
+            refractive = s.refractive;
+        }
+        else
+        {
+            GpuTriangle tri = triangleBuffer.triangles[bestTriangle];
+            // u — вес v1, v — вес v2, остаток — вес v0 (соглашение Мёллера—Транборе).
+            float w = 1.0 - bestBary.x - bestBary.y;
+            normal = normalize(tri.n0 * w + tri.n1 * bestBary.x + tri.n2 * bestBary.y);
+
+            offsetNormal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
+            offsetNormal = dot(offsetNormal, offsetNormal) > 1e-20 ? normalize(offsetNormal) : normal;
+            if (dot(offsetNormal, normal) < 0.0) offsetNormal = -offsetNormal;
+
+            GpuMaterial mat = materialBuffer.materials[tri.materialIndex];
+            albedo = mat.color;
+            reflectCoef = mat.reflect;
+            specularExp = mat.specular;
+            absorption = mat.absorption;
+            refractive = mat.refractive;
+
+            vec2 uv0 = vec2(tri.u0, tri.tv0);
+            vec2 uv1 = vec2(tri.u1, tri.tv1);
+            vec2 uv2 = vec2(tri.u2, tri.tv2);
+            // UV хранятся в диапазоне -1..1 (так их готовит импортер), текстура адресуется 0..1.
+            vec2 texUv = (uv0 * w + uv1 * bestBary.x + uv2 * bestBary.y) * 0.5 + 0.5;
+
+            if (mat.paramsTexture >= 0)
+            {
+                vec4 parameters = texture(textures[nonuniformEXT(mat.paramsTexture)], texUv);
+                reflectCoef = parameters.r;
+                specularExp = MinSpecularExponent + parameters.g * (MaxSpecularExponent - MinSpecularExponent);
+                refractive = parameters.b * 2.0;
+                absorption = parameters.a;
+            }
+
+            if (mat.colorTexture >= 0)
+            {
+                albedo = texture(textures[nonuniformEXT(mat.colorTexture)], texUv).rgb;
+            }
+
+            if (mat.normalTexture >= 0)
+            {
+                normal = PerturbNormal(normal, tri, uv0, uv1, uv2, texUv, mat.normalTexture);
+            }
+
+            // Подсветка рёбер (wireframe), как MeshObject.ShowEdges на CPU: точка рядом
+            // с любым ребром (минимальный барицентрический вес меньше ширины кромки)
+            // красится плоским цветом поверх текстуры.
+            if (camera.edgeWidth > 0.0 && min(w, min(bestBary.x, bestBary.y)) < camera.edgeWidth)
+            {
+                albedo = camera.edgeColor;
+                reflectCoef = 0.0;
+                specularExp = 500.0;
+                refractive = 0.0;
+                absorption = 1.0;
+            }
+        }
+
+        // Нормаль до разворота к камере: её знак — единственный способ отличить вход
+        // луча в материал от выхода из него (нужно и Френелю, и преломлению).
+        vec3 outwardNormal = normal;
+        if (dot(normal, ray.rd) > 0.0) normal = -normal;
+        if (dot(offsetNormal, ray.rd) > 0.0) offsetNormal = -offsetNormal;
+
+        // Разбиение энергии как на CPU (CalculateResultColor): зеркальная доля reflection;
+        // из остатка пропускаемая часть (1 - absorption) делится между преломлением и
+        // отражением по Френелю — вблизи нормали стекло почти не отражает, на скользящих
+        // углах почти зеркало. Веса считаются ДО освещения: зеркалу (directWeight = 0)
+        // теневые и AO-лучи не нужны вовсе — это самый дорогой холостой вызов.
+        reflectCoef = clamp(reflectCoef, 0.0, 1.0);
+        float transmission = 1.0 - clamp(absorption, 0.0, 1.0);
+        float fresnel = transmission > 0.0 && refractive > 0.0
+            ? SchlickReflectance(abs(dot(ray.rd, outwardNormal)), refractive)
+            : 0.0;
+
+        float reflectWeight = reflectCoef + (1.0 - reflectCoef) * transmission * fresnel;
+        float refractWeight = (1.0 - reflectCoef) * transmission * (1.0 - fresnel);
+        float directWeight = (1.0 - reflectCoef) * absorption;
+
+        if (directWeight > 0.003)
+        {
+            vec3 diffuse;
+            vec3 specular;
+            uint seed = HashUint(uint(gl_GlobalInvocationID.x) * 1973u
+                + uint(gl_GlobalInvocationID.y) * 9277u
+                + uint(camera.frameSeed) * 26699u
+                + uint(iterations) * 62611u);
+            ComputeLighting(point, normal, offsetNormal, -ray.rd, specularExp,
+                iterations <= 1, seed, diffuse, specular);
+
+            result += effectiveWeight * directWeight * (albedo * diffuse + specular);
+        }
+
+        if (reflectWeight > 0.01 && sp < BounceStackSize)
+        {
+            // Отражённый луч, как и теневой, отталкивается вдоль геометрической нормали:
+            // сдвиг вдоль заваленной шейдинговой мог оказаться под поверхностью, и луч
+            // тут же отражался от своего же треугольника.
+            stack[sp++] = Bounce(
+                point + offsetNormal * Epsilon,
+                reflect(ray.rd, normal),
+                effectiveWeight * reflectWeight * albedo,
+                vec3(1.0), 0.0);
+        }
+
+        if (refractWeight > 0.01 && sp < BounceStackSize)
+        {
+            bool entering = dot(ray.rd, outwardNormal) < 0.0;
+            vec3 refractionNormal = entering ? outwardNormal : -outwardNormal;
+            float eta = entering ? 1.0 / refractive : refractive;
+            vec3 refracted = refract(ray.rd, refractionNormal, eta);
+
+            if (dot(refracted, refracted) < 1e-12)
+            {
+                // Полное внутреннее отражение: преломлённого луча нет, энергия уходит
+                // в отражение (как на CPU, где в этом случае зовётся FindReflectLight).
+                stack[sp++] = Bounce(
+                    point + offsetNormal * Epsilon,
+                    reflect(ray.rd, normal),
+                    effectiveWeight * refractWeight * albedo,
+                    vec3(1.0), 0.0);
+            }
+            else
+            {
+                stack[sp++] = Bounce(
+                    point - refractionNormal * Epsilon,
+                    refracted,
+                    effectiveWeight * refractWeight,
+                    albedo, absorption);
+            }
+        }
+    }
+
+    return result;
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outImage);
+    if (pixel.x >= size.x || pixel.y >= size.y) return;
+
+    vec3 ro = camera.position.xyz;
+
+    // SSAA: сетка NxN сэмплов на пиксель, цена — квадрат сетки, поэтому для полётов
+    // камеры 1, для кадра на месте — больше. Точка внутри суб-ячейки случайная
+    // (джиттер от сида кадра): при накоплении кадров фиксированная сетка давала бы
+    // одни и те же лучи, и усреднение ничего бы не улучшало.
+    int samplesPerAxis = max(camera.samplesPerAxis, 1);
+    uint jitterSeed = HashUint(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(camera.frameSeed) * 26699u);
+
+    vec3 color = vec3(0.0);
+    for (int sy = 0; sy < samplesPerAxis; sy++)
+    {
+        for (int sx = 0; sx < samplesPerAxis; sx++)
+        {
+            float offsetX = (float(sx) + Rand01(jitterSeed)) / float(samplesPerAxis) - 0.5;
+            float offsetY = (float(sy) + Rand01(jitterSeed)) / float(samplesPerAxis) - 0.5;
+
+            // Та же генерация луча, что в CPU-рендерере: направление через сэмпл,
+            // нормировка на высоту экрана, поворот матрицей камеры.
+            vec3 dir = vec3(
+                (float(pixel.x) + offsetX - float(size.x) * 0.5) / float(size.y),
+                -(float(pixel.y) + offsetY - float(size.y) * 0.5) / float(size.y),
+                1.0
+            );
+            vec3 rd = normalize((camera.rotation * vec4(dir, 0.0)).xyz);
+
+            color += Trace(ro, rd);
+        }
+    }
+    color /= float(samplesPerAxis * samplesPerAxis);
+
+    // Накопление кадров: суммируем линейный цвет в float-буфере и выводим среднее.
+    // Тон-маппинг применяется уже к среднему — иначе каждый кадр клиппился бы по
+    // одиночке и накопление не вытягивало бы детали из пересвета.
+    vec4 accum = imageLoad(accumImage, pixel);
+    vec3 sum = camera.accumulatedCount == 0 ? color : accum.rgb + color;
+    imageStore(accumImage, pixel, vec4(sum, 1.0));
+    color = sum / float(camera.accumulatedCount + 1);
+
+    // Тон-маппинг как в CPU-рендерере (VecColor): exposure, кривая ACES (фит Кржиштофа
+    // Нарковича) и кусочный sRGB-энкод. Рейнхард поканально обесцвечивал яркие блики
+    // в белое пятно; ACES сохраняет соотношение каналов намного дольше.
+    color = max(color, vec3(0.0)) * camera.exposure;
+    color = clamp(color * (AcesA * color + AcesB) / (color * (AcesC * color + AcesD) + AcesE), 0.0, 1.0);
+    color = mix(color * 12.92, 1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, color));
+
+    imageStore(outImage, pixel, vec4(color, 1.0));
+}

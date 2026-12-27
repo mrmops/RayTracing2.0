@@ -32,14 +32,151 @@ public class TextureMaterial
     private static readonly Rgba32 FlatNormal = new(128, 128, 255, 255);
     private static readonly Rgba32 White = new(255, 255, 255, 255);
 
-    public TextureMaterial(string colorTexture, string normalTexture, string materialParametersTexture)
+    // Отсутствующая текстура параметров — это матовый непрозрачный материал, а не белый
+    // квадрат: белый читался бы как reflect=1 (чистое зеркало), exponent=512, refractive=2.
+    // G кодирует показатель Фонга на отрезке MinSpecularExponent..MaxSpecularExponent,
+    // 15/255 — это примерно 32.
+    private static readonly Rgba32 DefaultParams = new(0, 15, 0, 255);
+
+    public TextureMaterial(string colorTexture, string normalTexture, string materialParametersTexture, Vector3? colorTint = null)
+        : this(colorTexture, normalTexture, _loadTexture(materialParametersTexture, DefaultParams), colorTint)
+    {
+    }
+
+    // Вариант с уже готовой текстурой параметров (синтезированной, например, из
+    // spec-gloss карты — см. GlossinessToParamsImage).
+    public TextureMaterial(string colorTexture, string normalTexture, Image<Rgba32> paramsImage, Vector3? colorTint = null)
     {
         _colorTexture = _loadTexture(colorTexture, White);
         _normalTexture = _loadTexture(normalTexture, FlatNormal);
-        _materialParametersTexture = _loadTexture(materialParametersTexture, White);
+        _materialParametersTexture = paramsImage;
+
+        // diffuseFactor/baseColorFactor из glTF — множитель к карте цвета (у девушки им
+        // выкрашены волосы: сама карта белая). Альфу фактора не трогаем: у BLEND-материалов
+        // Sketchfab она лжёт (0.04 при видимых волосах), реальная альфа живёт в текстуре.
+        if (colorTint is { } tint && (tint.X < 0.999f || tint.Y < 0.999f || tint.Z < 0.999f))
+        {
+            _colorTexture.ProcessPixelRows(accessor =>
+            {
+                for (var y = 0; y < accessor.Height; y++)
+                {
+                    var row = accessor.GetRowSpan(y);
+                    for (var i = 0; i < row.Length; i++)
+                    {
+                        row[i].R = (byte)(row[i].R * tint.X);
+                        row[i].G = (byte)(row[i].G * tint.Y);
+                        row[i].B = (byte)(row[i].B * tint.Z);
+                    }
+                }
+            });
+        }
     }
 
-    private Image<Rgba32> _loadTexture(string path, Rgba32 fallback)
+    // Глянец -> показатель Фонга через шероховатость: exponent = 2/r^2 - 2, r = 1 - g,
+    // зажато в кодируемый диапазон. g=0 — матовый минимум, g=0.8 — около 50.
+    public static float GlossinessToSpecularExponent(float glossiness)
+    {
+        var roughness = Math.Max(1f - glossiness, 0.02f);
+        var exponent = 2f / (roughness * roughness) - 2f;
+        return Math.Clamp(exponent, MinSpecularExponent, MaxSpecularExponent);
+    }
+
+    // Строит текстуру параметров из карты specularGlossiness (KHR_materials_pbrSpecularGlossiness):
+    // глянец живёт в альфа-канале и домножается на glossinessFactor материала. Остальные
+    // каналы — нейтральные: без зеркальности, без преломления, полностью непрозрачный.
+    // Цвет specular теряем: в нашей модели материала блик всегда белый.
+    public static Image<Rgba32> GlossinessToParamsImage(Image<Rgba32> specGloss, float glossinessFactor)
+    {
+        var result = new Image<Rgba32>(specGloss.Width, specGloss.Height);
+        for (var y = 0; y < specGloss.Height; y++)
+        {
+            for (var x = 0; x < specGloss.Width; x++)
+            {
+                var glossiness = specGloss[x, y].A / 255f * glossinessFactor;
+                result[x, y] = new Rgba32(0, GlossinessByte(glossiness), 0, 255);
+            }
+        }
+
+        return result;
+    }
+
+    // Плоская 1x1 params-текстура для материала, у которого глянец задан только фактором.
+    public static Image<Rgba32> FlatParamsImage(float glossiness) =>
+        new(1, 1, new Rgba32(0, GlossinessByte(glossiness), 0, 255));
+
+    // Вариант полностью из синтезированных текстур — для материалов, собранных в коде
+    // без файлов: сплошной цвет, нормаль плоская (отражения/преломления/глянец живут
+    // в params). Сценам-примитивам файловые текстуры не нужны.
+    public TextureMaterial(Image<Rgba32> colorImage, Image<Rgba32> paramsImage)
+    {
+        _colorTexture = colorImage;
+        _normalTexture = new Image<Rgba32>(1, 1, FlatNormal);
+        _materialParametersTexture = paramsImage;
+    }
+
+    private static byte GlossinessByte(float glossiness) =>
+        (byte)Math.Clamp(
+            (GlossinessToSpecularExponent(glossiness) - MinSpecularExponent)
+            / (MaxSpecularExponent - MinSpecularExponent) * 255f,
+            0f, 255f);
+
+    // Проверка alpha-cutout по ПЛОЩАДИ треугольника в UV: есть ли внутри него хоть один
+    // тексел с альфой >= cutoff. Теста по вершинам недостаточно: у hair-карточек пряди
+    // проходят через середину длинных треугольников, а их вершины лежат в прозрачной зоне.
+    public bool AnyOpaqueInTriangle(Vector2 uvA, Vector2 uvB, Vector2 uvC, float cutoff)
+    {
+        var a = _toTexelSpace(uvA);
+        var b = _toTexelSpace(uvB);
+        var c = _toTexelSpace(uvC);
+
+        var minX = Math.Max(0, (int)MathF.Floor(MathF.Min(a.X, MathF.Min(b.X, c.X))));
+        var maxX = Math.Min(_colorTexture.Width - 1, (int)MathF.Ceiling(MathF.Max(a.X, MathF.Max(b.X, c.X))));
+        var minY = Math.Max(0, (int)MathF.Floor(MathF.Min(a.Y, MathF.Min(b.Y, c.Y))));
+        var maxY = Math.Min(_colorTexture.Height - 1, (int)MathF.Ceiling(MathF.Max(a.Y, MathF.Max(b.Y, c.Y))));
+
+        if (minX > maxX || minY > maxY) return false;
+
+        // Огромные треугольники (вся текстура) растеризуем по сетке, чтобы импорт не
+        // превратился в перебор мегапикселей на треугольник.
+        var area = (long)(maxX - minX + 1) * (maxY - minY + 1);
+        var step = area > 4096 ? (int)MathF.Ceiling(MathF.Sqrt(area / 4096f)) : 1;
+
+        var threshold = cutoff * 255f;
+
+        for (var y = minY; y <= maxY; y += step)
+        for (var x = minX; x <= maxX; x += step)
+        {
+            var p = new Vector2(x + 0.5f, y + 0.5f);
+            if (!_insideTriangle(p, a, b, c)) continue;
+            if (_colorTexture[x, y].A >= threshold) return true;
+        }
+
+        return false;
+    }
+
+    private Vector2 _toTexelSpace(Vector2 textureCoordinates)
+    {
+        // Хранимый диапазон -1..1 -> пиксельные координаты (край тексела — целое число).
+        return new Vector2(
+            (textureCoordinates.X + 1f) * 0.5f * _colorTexture.Width,
+            (textureCoordinates.Y + 1f) * 0.5f * _colorTexture.Height
+        );
+    }
+
+    private static bool _insideTriangle(Vector2 p, Vector2 a, Vector2 b, Vector2 c)
+    {
+        var d1 = _cross(p, a, b);
+        var d2 = _cross(p, b, c);
+        var d3 = _cross(p, c, a);
+        var hasNegative = d1 < 0 || d2 < 0 || d3 < 0;
+        var hasPositive = d1 > 0 || d2 > 0 || d3 > 0;
+        return !(hasNegative && hasPositive);
+    }
+
+    private static float _cross(Vector2 p, Vector2 a, Vector2 b) =>
+        (p.X - a.X) * (b.Y - a.Y) - (p.Y - a.Y) * (b.X - a.X);
+
+    private static Image<Rgba32> _loadTexture(string path, Rgba32 fallback)
     {
         Image<Rgba32> img;
         if (string.IsNullOrEmpty(path) || !System.IO.File.Exists(path))
@@ -76,6 +213,89 @@ public class TextureMaterial
         if (_normalTexture != null) sum += (long)_normalTexture.Width * _normalTexture.Height * 4;
         if (_materialParametersTexture != null) sum += (long)_materialParametersTexture.Width * _materialParametersTexture.Height * 4;
         return sum;
+    }
+
+    // Текстуры материала для GPU-рендера: сырые RGBA-пиксели. Карта цвета помечается srgb —
+    // под неё создаётся картинка формата R8G8B8A8_SRGB с аппаратным декодированием,
+    // остальные читаются сырыми значениями, как в _sampleRaw.
+    public GpuTexture ExportGpuColorTexture() => ExportGpuTexture(_colorTexture, srgb: true);
+    public GpuTexture ExportGpuNormalTexture() => ExportGpuTexture(_normalTexture, srgb: false);
+    public GpuTexture ExportGpuParametersTexture() => ExportGpuTexture(_materialParametersTexture, srgb: false);
+
+    // Порог alpha-теста на GPU: пиксели карты цвета с альфой ниже него не рисуются и не
+    // отбрасывают тень (волосы, ресницы). -1 — тест выключен, материал полностью непрозрачен.
+    public float AlphaCutoff { get; set; } = -1f;
+
+    // alphaMode BLEND из glTF: альфа дробная — поверхность видна на долю alpha, остаток
+    // луча проходит насквозь (GPU-рендер). false — бинарный cutout по AlphaCutoff.
+    public bool IsBlend { get; set; }
+
+    private static GpuTexture ExportGpuTexture(Image<Rgba32> image, bool srgb)
+    {
+        var pixels = new byte[image.Width * image.Height * 4];
+        image.CopyPixelDataTo(pixels);
+        return new GpuTexture { Width = image.Width, Height = image.Height, Pixels = pixels, Srgb = srgb };
+    }
+
+    // Плоское приближение материала для GPU-рендера: средний цвет и средние параметры по
+    // редкой сетке сэмплов (используются как фолбэк для текстурных каналов и для
+    // отсутствующих текстур). Точность второго знака здесь ничего не решает, а полный
+    // проход по текстуре 4096x4096 занял бы секунды.
+    // Индексы текстур ссылаются на массив sampler2D в шейдере; -1 — текстуры нет.
+    public GpuMaterial ExportApproxGpuMaterial(int colorTexture, int normalTexture, int paramsTexture)
+    {
+        var color = Vector3.Zero;
+        var samples = 0;
+
+        var xStep = Math.Max(1, _colorTexture.Width / 32);
+        var yStep = Math.Max(1, _colorTexture.Height / 32);
+        for (var y = 0; y < _colorTexture.Height; y += yStep)
+        {
+            for (var x = 0; x < _colorTexture.Width; x += xStep)
+            {
+                var texel = _colorTexture[x, y];
+                color += new Vector3(
+                    VecColor.SrgbToLinear(texel.R),
+                    VecColor.SrgbToLinear(texel.G),
+                    VecColor.SrgbToLinear(texel.B));
+                samples++;
+            }
+        }
+
+        color /= Math.Max(1, samples);
+
+        float reflect = 0, specular = 0, refractive = 0, absorption = 0;
+        samples = 0;
+
+        xStep = Math.Max(1, _materialParametersTexture.Width / 32);
+        yStep = Math.Max(1, _materialParametersTexture.Height / 32);
+        for (var y = 0; y < _materialParametersTexture.Height; y += yStep)
+        {
+            for (var x = 0; x < _materialParametersTexture.Width; x += xStep)
+            {
+                var texel = _materialParametersTexture[x, y];
+                reflect += texel.R / 255f;
+                specular += MinSpecularExponent + texel.G / 255f * (MaxSpecularExponent - MinSpecularExponent);
+                refractive += texel.B / 255f * MaxRefractiveIndex;
+                absorption += texel.A / 255f;
+                samples++;
+            }
+        }
+
+        var count = Math.Max(1, samples);
+        return new GpuMaterial
+        {
+            Color = color,
+            Reflect = reflect / count,
+            Specular = specular / count,
+            Refractive = refractive / count,
+            Absorption = absorption / count,
+            AlphaCutoff = AlphaCutoff,
+            Blend = IsBlend ? 1f : 0f,
+            ColorTexture = colorTexture,
+            NormalTexture = normalTexture,
+            ParamsTexture = paramsTexture
+        };
     }
 
     public MaterialData GetMaterialData(Vector2 textureCoordinates, TangentBasis basis)

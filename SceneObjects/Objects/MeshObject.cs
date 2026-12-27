@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Collections.Generic;
@@ -54,6 +54,46 @@ namespace RayTracing2._0.SceneObjects.Objects
         public int GetTriangleCount() => _indices.Length / 3;
         public int GetVertexCount() => _vertices.Length;
         public TextureMaterial GetTextureMaterial() => _material;
+
+        // Выгружает все треугольники меша в плоский массив для GPU-рендера (compute-шейдер).
+        // Нормали интерполируются по вершинам; если у меша их нет — берётся нормаль грани.
+        public void ExportTriangles(List<GpuTriangle> output, int materialIndex)
+        {
+            var triCount = _indices.Length / 3;
+            for (int i = 0; i < triCount; i++)
+            {
+                int ia = _indices[i * 3 + 0];
+                int ib = _indices[i * 3 + 1];
+                int ic = _indices[i * 3 + 2];
+
+                var v0 = _vertices[ia];
+                var v1 = _vertices[ib];
+                var v2 = _vertices[ic];
+
+                var hasNormals = _normals.Length > ia && _normals.Length > ib && _normals.Length > ic
+                                 && _normals[ia] != Vector3.Zero;
+                var faceNormal = Vector3.Normalize(Vector3.Cross(v1 - v0, v2 - v0));
+
+                var hasUvs = _uvs.Length > ia && _uvs.Length > ib && _uvs.Length > ic;
+
+                output.Add(new GpuTriangle
+                {
+                    V0 = v0,
+                    V1 = v1,
+                    V2 = v2,
+                    N0 = hasNormals ? _normals[ia] : faceNormal,
+                    N1 = hasNormals ? _normals[ib] : faceNormal,
+                    N2 = hasNormals ? _normals[ic] : faceNormal,
+                    TU0 = hasUvs ? _uvs[ia].X : 0f,
+                    TV0 = hasUvs ? _uvs[ia].Y : 0f,
+                    TU1 = hasUvs ? _uvs[ib].X : 0f,
+                    TV1 = hasUvs ? _uvs[ib].Y : 0f,
+                    TU2 = hasUvs ? _uvs[ic].X : 0f,
+                    TV2 = hasUvs ? _uvs[ic].Y : 0f,
+                    MaterialIndex = materialIndex
+                });
+            }
+        }
 
         private const float MinRayLength = 0.0001f;
 

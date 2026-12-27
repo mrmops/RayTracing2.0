@@ -1,4 +1,7 @@
-﻿namespace RayTracing2._0
+﻿using System.Windows.Forms;
+using RayTracing2._0.ui_components;
+
+namespace RayTracing2._0
 {
     partial class Form1
     {
@@ -37,15 +40,23 @@
             // 
             // pictureBox
             // 
-            pictureBox.BackColor = System.Drawing.SystemColors.ActiveCaption;
-            pictureBox.Dock = System.Windows.Forms.DockStyle.Fill;
-            pictureBox.Location = new System.Drawing.Point(0, 0);
-            pictureBox.Margin = new System.Windows.Forms.Padding(4, 3, 4, 3);
-            pictureBox.Name = "pictureBox";
-            pictureBox.Size = new System.Drawing.Size(1161, 652);
-            pictureBox.TabIndex = 0;
-            pictureBox.TabStop = false;
-            pictureBox.Click += pictureBox_Click;
+            // pictureBox.BackColor = System.Drawing.SystemColors.ActiveCaption;
+            // pictureBox.Dock = System.Windows.Forms.DockStyle.Fill;
+            // pictureBox.Location = new System.Drawing.Point(0, 0);
+            // pictureBox.Margin = new System.Windows.Forms.Padding(4, 3, 4, 3);
+            // pictureBox.Name = "pictureBox";
+            // pictureBox.Size = new System.Drawing.Size(1161, 652);
+            // pictureBox.TabIndex = 0;
+            // pictureBox.TabStop = false;
+            // pictureBox.Click += pictureBox_Click;
+            //
+            // 
+            //
+            
+            _vulkanPanel = new VulkanRenderPanel();
+            _vulkanPanel.Dock = DockStyle.Fill;
+            this.Controls.Add(_vulkanPanel);
+            
             // 
             // panel1
             // 
@@ -89,5 +100,7 @@
         #endregion
 
         private System.Windows.Forms.Label label1;
+        
+        private  VulkanRenderPanel _vulkanPanel;
     }
 }

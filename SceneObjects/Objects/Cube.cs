@@ -231,6 +231,31 @@ public class Cube : ISceneObject
         return new Bounds(_center - new Vector3(half), _center + new Vector3(half));
     }
 
+    // Выгружает 12 треугольников куба в плоский массив для GPU-рендера (compute-шейдер).
+    // Грани плоские, поэтому нормаль одна на треугольник.
+    public void ExportTriangles(List<GpuTriangle> output, int materialIndex)
+    {
+        foreach (var triangle in _triangles)
+        {
+            output.Add(new GpuTriangle
+            {
+                V0 = triangle.SideA.Location,
+                V1 = triangle.SideB.Location,
+                V2 = triangle.SideC.Location,
+                N0 = triangle.PlaneNormal,
+                N1 = triangle.PlaneNormal,
+                N2 = triangle.PlaneNormal,
+                TU0 = triangle.SideA.TextureCoordinates.X,
+                TV0 = triangle.SideA.TextureCoordinates.Y,
+                TU1 = triangle.SideB.TextureCoordinates.X,
+                TV1 = triangle.SideB.TextureCoordinates.Y,
+                TU2 = triangle.SideC.TextureCoordinates.X,
+                TV2 = triangle.SideC.TextureCoordinates.Y,
+                MaterialIndex = materialIndex
+            });
+        }
+    }
+
     /*private Vector3 NewRandomNormal(Vector3 normal)
     {
         var x = random.NextDouble() - 0.5;

@@ -1,4 +1,4 @@
-﻿using Assimp;
+using Assimp;
 using RayTracing2._0.SceneObjects;
 using RayTracing2._0.Utils;
 using System;
@@ -67,7 +67,17 @@ static class Program
 
             var shotScene = new Scene { SamplesPerPixelAxis = samples };
 
-            var shotModelDir = Path.Combine(AppContext.BaseDirectory, "3dobj", "friren");
+            // Необязательная позиция камеры: --shot 1 480 360 out.png 1 0 -0.05 3.2 —
+            // позволяет подлететь к модели, не трогая сцену.
+            if (args.Length > 8
+                && float.TryParse(args[6], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var camX)
+                && float.TryParse(args[7], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var camY)
+                && float.TryParse(args[8], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var camZ))
+            {
+                shotScene.CameraPosition = new System.Numerics.Vector3(camX, camY, camZ);
+            }
+
+            var shotModelDir = Path.Combine(AppContext.BaseDirectory, "3dobj", ModelImporter.DefaultModelDirectory);
             if (Directory.Exists(shotModelDir))
             {
                 var shotFiles = new List<string>();

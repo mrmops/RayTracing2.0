@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using SixLabors.ImageSharp.PixelFormats;
 
@@ -30,6 +30,11 @@ public struct VecColor
     }
 
     public static VecColor Empty => new(0f, 0f, 0f);
+
+    // Линейные компоненты — для выгрузки материалов в GPU-структуры (см. Scene.ExportGpuSpheres).
+    public float R => _r;
+    public float G => _g;
+    public float B => _b;
 
     // Linear white: the radiance of a perfectly reflecting surface under a unit light.
     public static VecColor Full => new(1f, 1f, 1f);

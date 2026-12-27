@@ -1,4 +1,4 @@
-﻿using RayTracing2._0.Infostructure;
+using RayTracing2._0.Infostructure;
 using RayTracing2._0.Lights;
 using RayTracing2._0.SceneObjects;
 using RayTracing2._0.SceneObjects.Materials;
@@ -6,6 +6,7 @@ using RayTracing2._0.SceneObjects.Materials.Models;
 using RayTracing2._0.SceneObjects.Objects;
 using RayTracing2._0.SceneObjects.Objects.Spheres;
 using RayTracing2._0.Utils.Extensions;
+using SixLabors.ImageSharp.PixelFormats;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -164,7 +165,7 @@ public class Scene
             _sceneObjects.AddRange(imported);
 
             // translate imported objects away from camera to avoid immediate overlap
-            var offset = new Vector3(0, 0, 5f);
+            var offset = new Vector3(0, -1f, 5f);
             foreach (var obj in imported)
             {
                 if (obj is SceneObjects.Objects.MeshObject mo)
@@ -206,18 +207,124 @@ public class Scene
 
         Console.WriteLine($"Scene stats: meshes={totalMeshes}, triangles={totalTriangles}, vertices={totalVertices}, textureBytes={totalTextureBytes / 1024} KB");
     }
+    // Вся сцена для GPU-рейтрейсера: сферы — аналитически, треугольники мешей и куба —
+    // плоским массивом с BVH поверх, плюс текстуры и источники света.
+    public GpuSceneData ExportGpuScene()
+    {
+        var spheres = new List<GpuSphere>();
+        var materials = new List<GpuMaterial>();
+        var materialIndices = new Dictionary<TextureMaterial, int>();
+        var triangles = new List<GpuTriangle>();
+        var textures = new List<GpuTexture>();
+        var lights = new List<GpuLight>();
+
+        // 1x1 — это фолбэк-текстуры, которые TextureMaterial создаёт для отсутствующих
+        // файлов: выгружать их нет смысла, материал получит -1 и возьмёт плоское значение.
+        int AddTexture(GpuTexture texture)
+        {
+            if (texture.Width == 1 && texture.Height == 1) return -1;
+            textures.Add(texture);
+            return textures.Count - 1;
+        }
+
+        int MaterialIndexFor(TextureMaterial material)
+        {
+            if (!materialIndices.TryGetValue(material, out var index))
+            {
+                index = materials.Count;
+                materials.Add(material.ExportApproxGpuMaterial(
+                    AddTexture(material.ExportGpuColorTexture()),
+                    AddTexture(material.ExportGpuNormalTexture()),
+                    AddTexture(material.ExportGpuParametersTexture())));
+                materialIndices[material] = index;
+            }
+
+            return index;
+        }
+
+        foreach (var obj in _sceneObjects)
+        {
+            switch (obj)
+            {
+                case Sphere sphere:
+                    var sphereMaterial = sphere.Material;
+                    spheres.Add(new GpuSphere
+                    {
+                        Center = sphere.Center,
+                        Radius = (float)sphere.Radius,
+                        Color = new Vector3(sphereMaterial.Color.R, sphereMaterial.Color.G, sphereMaterial.Color.B),
+                        Reflect = (float)sphereMaterial.ReflectCoef,
+                        Specular = (float)sphereMaterial.SpecularCoef,
+                        Refractive = (float)sphereMaterial.RefractiveCoef,
+                        Absorption = (float)sphereMaterial.AbsorptionCoefficient
+                    });
+                    break;
+                case MeshObject mesh:
+                    mesh.ExportTriangles(triangles, MaterialIndexFor(mesh.GetTextureMaterial()));
+                    break;
+                case Cube cube:
+                    cube.ExportTriangles(triangles, MaterialIndexFor(cube.Material));
+                    break;
+            }
+        }
+
+        foreach (var light in _lights)
+        {
+            var color = new Vector3(light.Color.R, light.Color.G, light.Color.B);
+            switch (light)
+            {
+                case PointLight pointLight:
+                    lights.Add(new GpuLight
+                    {
+                        Type = 0,
+                        PositionOrDirection = pointLight.Location,
+                        Color = color,
+                        Intensity = (float)light.Intensity,
+                        Radius = light.Radius
+                    });
+                    break;
+                case DirectionLight directionLight:
+                    lights.Add(new GpuLight
+                    {
+                        Type = 1,
+                        PositionOrDirection = directionLight.Direction,
+                        Color = color,
+                        Intensity = (float)light.Intensity,
+                        Radius = light.Radius
+                    });
+                    break;
+            }
+        }
+
+        var triangleArray = triangles.ToArray();
+        var nodes = GpuBvhBuilder.Build(triangleArray);
+
+        Console.WriteLine($"GPU scene: {spheres.Count} spheres, {triangleArray.Length} triangles, {nodes.Length} BVH nodes, {materials.Count} materials, {textures.Count} textures, {lights.Count} lights");
+
+        return new GpuSceneData
+        {
+            Spheres = spheres.ToArray(),
+            Materials = materials.ToArray(),
+            Triangles = triangleArray,
+            BvhNodes = nodes,
+            Textures = textures.ToArray(),
+            Lights = lights.ToArray()
+        };
+    }
+
     private readonly List<ISceneObject> _sceneObjects = new List<ISceneObject> {
-        new Sphere(
-            new Vector3(0, -1, 2),
-            1,
-            new CustomMaterial(
-                VecColor.FromColor(Color.Blue),
-                0.3,
-                500,
-                2.5,
-                0.5
-            )
-        ),
+        // Тестовые сферы выключены: их роль в витрине играют кубы ниже.
+        //new Sphere(
+        //    new Vector3(0, -1, 2),
+        //    1,
+        //    new CustomMaterial(
+        //        VecColor.FromColor(Color.Blue),
+        //        0.3,
+        //        500,
+        //        2.5,
+        //        0.5
+        //    )
+        //),
         //new Lens(
         //    new Glass(
         //        VecColor.FromColor(Color.White),
@@ -229,7 +336,7 @@ public class Scene
         //),
 
         //new Sphere(
-        //    new Vector3(-2, 0, 4),
+        //    new Vector3(2, 0, 4),
         //    1,
         //    new Glass(
         //        VecColor.FromColor(Color.Red),
@@ -238,16 +345,47 @@ public class Scene
         //    )
         //),
 
-         //cube removed to reduce initial scene complexity while testing imported model
-         new Cube(
-             new TextureMaterial(
-                 "Textures/colors.tga",
-                 "Textures/normals.tga",
-                 "Textures/parameters3.tga"
-             ),
-             20,
-             new Vector3(0f, 0f, 5f)
-         ),
+        // // Комната: вся сцена живёт внутри неё (камера стартует в (0,0,0) — стена в
+        // // единице позади неё), стены текстурированные, пол — жёлтая сфера-«земля»
+        // // в конце списка. Размер 8: при большей комнате свет с затуханием 1/d²
+        // // просто не дотягивался до стен, и они тонули в темноте. Параметры — плоский
+        // // матовый: у parameters3.tga канал reflect ненулевой, и стены превращались
+        // // в зеркала с бесконечными повторами сцены.
+        // new Cube(
+        //     new TextureMaterial("Textures/colors.tga", "Textures/normals.tga", TextureMaterial.FlatParamsImage(0.1f)),
+        //     8,
+        //     new Vector3(0, 0, 5)
+        // ),
+        //
+        // // Зеркальный куб: reflect=1, глянец 0.95 — отражает модель и цветные кубы
+        // // перед собой (стоит глубже них, иначе в кадре был бы просто белым:
+        // // отражать ему было бы нечего, кроме пустой передней стены).
+        // new Cube(
+        //     new TextureMaterial(SolidColor(new Rgba32(255, 255, 255)), ParamsImage(255, 0.95f, 0, 255)),
+        //     2,
+        //     new Vector3(-2f, 0, 6.5f)
+        // ),
+        //
+        // // Стеклянный куб напротив: refractive = 200/255*2 ≈ 1.57, absorption = 0.05 —
+        // // преломление фона, Френель по рёбрам, лёгкое голубое тонирование сквозь него.
+        // new Cube(
+        //     new TextureMaterial(SolidColor(new Rgba32(220, 240, 255)), ParamsImage(0, 0.9f, 200, 13)),
+        //     2,
+        //     new Vector3(2f, 0, 6.5f)
+        // ),
+        //
+        // // Глянцевые цветные кубы на полу: диффузный цвет + белый блик, на них же видны
+        // // мягкие тени от источника с радиусом.
+        // new Cube(
+        //     new TextureMaterial(SolidColor(new Rgba32(200, 30, 30)), ParamsImage(0, 0.8f, 0, 255)),
+        //     1,
+        //     new Vector3(-1f, -0.5f, 4f)
+        // ),
+        // new Cube(
+        //     new TextureMaterial(SolidColor(new Rgba32(30, 170, 60)), ParamsImage(0, 0.8f, 0, 255)),
+        //     1,
+        //     new Vector3(1f, -0.5f, 4.3f)
+        // ),
 
         // new Prism(
         //     2,
@@ -260,17 +398,17 @@ public class Scene
         //     )
         // ),
 
-        new Sphere(
-            new Vector3(2, 0, 4),
-            1,
-            new CustomMaterial(
-                VecColor.FromColor(Color.Green),
-                1,
-                500,
-                0,
-                1
-            )
-        ),
+        // new Sphere(
+        //     new Vector3(2, 0, 4),
+        //     1,
+        //     new CustomMaterial(
+        //         VecColor.FromColor(Color.Transparent),
+        //         1,
+        //         500,
+        //         0,
+        //         1
+        //     )
+        // ),
 
         new Sphere(
             new Vector3(0, -5001, 0),
@@ -284,6 +422,19 @@ public class Scene
             )
         ),
     };
+
+    // Сплошной цвет 1x1 и params-текстура с ручными каналами (R — reflect, G — глянец,
+    // B — refractive = value/255*2, A — absorption = value/255): материалы для
+    // примитивов собираются в коде, без файлов.
+    private static SixLabors.ImageSharp.Image<Rgba32> SolidColor(Rgba32 color) => new(1, 1, color);
+
+    private static SixLabors.ImageSharp.Image<Rgba32> ParamsImage(byte reflect, float glossiness, byte refractive, byte absorption)
+    {
+        var image = TextureMaterial.FlatParamsImage(glossiness);
+        var pixel = image[0, 0];
+        image[0, 0] = new Rgba32(reflect, pixel.G, refractive, absorption);
+        return image;
+    }
 
     // reusable packed pixel buffer to avoid per-frame allocations
     private int[] _packedBuffer = Array.Empty<int>();
@@ -315,7 +466,9 @@ public class Scene
     private long _copyTicks;
     private long _hitCount;
 
-    public Vector3 CameraPosition = new(0, 0, 0);
+    // Стартовая позиция: z=2, чтобы камера оказалась ВНУТРИ комнаты-витрины (стены
+    // z ∈ [1, 9]) и сразу смотрела на модель и кубы, а не на внешнюю сторону фасада.
+    public Vector3 CameraPosition = new(0, 0, 2);
     public Matrix4x4 RotationMatrix = System.Numerics.Matrix4x4.Identity;
     private readonly float _lenghtToNearBorder = 1;
 
@@ -368,6 +521,9 @@ public class Scene
         // shadow rays to stay smooth and reads as a blurred shadow rather than a soft one if
         // it does not get them.
         new PointLight(new Vector3(1.99f, 1.17f, 6.37f), VecColor.FromColor(Color.White), 14, radius: 0.06f),
+        // Заливка спереди-слева: основной источник стоит за моделью, и без него лицевая
+        // сторона уходила в чистый силуэт. Радиус 0.15 — широкая полутень, витринно.
+        new PointLight(new Vector3(-1.5f, 1.5f, 2.8f), VecColor.FromColor(Color.White), 6, radius: 0.15f),
         // All four of these point along -Z, so every one of them lit the cube's front face at
         // once: the diffuse sum reached (310, 266, 266) against a ceiling of 255, and the normal
         // map had no headroom left to show up in. That ceiling is gone - shading runs in
@@ -375,7 +531,10 @@ public class Scene
         // ones that were switched off to stay under it can come back if you want them.
         //new DirectionLight(new Vector3(0, 4, -7), VecColor.FromColor(Color.White), 0.2),
         //new DirectionLight(new Vector3(9, 4, -7), VecColor.FromColor(Color.White), 0.6),
-        new DirectionLight(new Vector3(-9, 4, -7), VecColor.FromColor(Color.White), 0.8, radius: 0.015f),
+        // Направленный свет в закрытой комнате бесполезен: теневой луч к бесконечности
+        // упирается в стену, и весь источник в тени. Оставлен выключенным, иначе просто
+        // жжём теневые лучи каждый кадр.
+        //new DirectionLight(new Vector3(-9, 4, -7), VecColor.FromColor(Color.White), 0.8, radius: 0.015f),
     };
 
     [SupportedOSPlatform("windows")]
