@@ -9,7 +9,7 @@ namespace RayTracing2._0.Infostructure;
 // vec3 выравнивается по 16 байт, поэтому за Color сразу идёт Reflect, добивая слот.
 // Индексы текстур ссылаются на массив sampler2D в шейдере; -1 — текстуры нет,
 // используется плоское значение из полей выше.
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct GpuMaterial
 {
     public Vector3 Color;
@@ -30,7 +30,7 @@ public struct GpuMaterial
 // Позиции, нормали и UV всех трёх вершин — плоско, без индексного буфера: так шейдер
 // треугольник читает одним обращением, ценой ~110 МБ на миллион треугольников.
 // Текстурные координаты разложены по float-слотам после позиций и нормалей.
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct GpuTriangle
 {
     public Vector3 V0;
@@ -54,7 +54,7 @@ public struct GpuTriangle
 // Разметка должна побайтово совпадать с struct GpuLight в shaders/shader.comp (std430).
 // Type: 0 — точечный (PositionOrDirection — позиция, затухание 1/d²),
 //       1 — направленный (PositionOrDirection — направление К источнику).
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct GpuLight
 {
     public Vector3 PositionOrDirection;
@@ -82,7 +82,7 @@ public class GpuTexture
 // Внутренний узел: ChildA/ChildB — индексы дочерних узлов.
 // Лист: ChildA — индекс первого треугольника, ChildB = -(количество) - 1 (отрицательный —
 // признак листа). Треугольники листа лежат в массиве непрерывно — билдер их переупорядочивает.
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
 public struct GpuBvhNode
 {
     public Vector3 BoundsMin;

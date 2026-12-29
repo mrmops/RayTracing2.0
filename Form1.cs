@@ -28,7 +28,7 @@ public partial class Form1 : Form
         _vulkanPanel.MouseClick += ToggleIsNavigation;
         // Панель рендера занимает всё окно и в z-order лежит выше метки — вытаскиваем метку наверх.
         label1.BringToFront();
-        Size = new Size(200, 200);
+        Size = new Size(600, 600);
 
         // On shown: import models from output 3dobj/friren folder (if present) on background thread, then start render thread
         Shown += async (_, __) =>

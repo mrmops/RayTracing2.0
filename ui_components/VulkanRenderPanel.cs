@@ -35,6 +35,7 @@ using ImageLayout = Silk.NET.Vulkan.ImageLayout;
 public unsafe class VulkanRenderPanel : Panel
 {
     private const int WorkGroupSize = 8;
+    private const Format StorageImageFormat = Format.R8G8B8A8Unorm;
 
     // Инфраструктура Vulkan
     private Vk _vk = null!;
@@ -62,7 +63,6 @@ public unsafe class VulkanRenderPanel : Panel
     private Image _storageImage;
     private DeviceMemory _storageImageMemory;
     private ImageView _storageImageView;
-    private Format _storageImageFormat;
 
     // Динамическое разрешение: пока камера/параметры меняются, холст рендерится с
     // пониженным масштабом (быстрый превью-ответ), на месте — полный размер и
@@ -514,12 +514,18 @@ public unsafe class VulkanRenderPanel : Panel
 
     private void CreateStorageImage()
     {
-        // Формат swapchain (обычно B8G8R8A8) берём, если GPU умеет писать в него из шейдера;
-        // иначе R8G8B8A8 — поддержка storage для него обязательна по спецификации.
-        _vk.GetPhysicalDeviceFormatProperties(_physicalDevice, _swapchainFormat, out var formatProps);
-        _storageImageFormat = (formatProps.OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0
-            ? _swapchainFormat
-            : Format.R8G8B8A8Unorm;
+        _vk.GetPhysicalDeviceFormatProperties(_physicalDevice, StorageImageFormat, out var formatProps);
+        var requiredFeatures = FormatFeatureFlags.StorageImageBit | FormatFeatureFlags.BlitSrcBit;
+        if ((formatProps.OptimalTilingFeatures & requiredFeatures) != requiredFeatures)
+        {
+            throw new Exception("GPU does not support RGBA8 storage images with blit source usage.");
+        }
+
+        _vk.GetPhysicalDeviceFormatProperties(_physicalDevice, _swapchainFormat, out var swapchainProps);
+        if ((swapchainProps.OptimalTilingFeatures & FormatFeatureFlags.BlitDstBit) == 0)
+        {
+            throw new Exception("Swapchain format does not support blit destination usage.");
+        }
 
         // Линейный фильтр для блита, если формат умеет; иначе ближайший сосед.
         _blitFilter = (formatProps.OptimalTilingFeatures & FormatFeatureFlags.SampledImageFilterLinearBit) != 0
@@ -531,7 +537,7 @@ public unsafe class VulkanRenderPanel : Panel
             Math.Max(1, (uint)(_swapchainExtent.Width * _renderScale)),
             Math.Max(1, (uint)(_swapchainExtent.Height * _renderScale)));
 
-        CreateImage2D(_storageImageFormat, ImageUsageFlags.StorageBit | ImageUsageFlags.TransferSrcBit,
+        CreateImage2D(StorageImageFormat, ImageUsageFlags.StorageBit | ImageUsageFlags.TransferSrcBit,
             out _storageImage, out _storageImageMemory, out _storageImageView);
 
         // Буфер накопления: суммы линейного HDR-цвета, поэтому rgba32f и только Storage —
@@ -1191,6 +1197,20 @@ public unsafe class VulkanRenderPanel : Panel
         {
             var copy = new BufferCopy { Size = size };
             _vk.CmdCopyBuffer(commandBuffer, staging, deviceBuffer, 1, &copy);
+            var barrier = new BufferMemoryBarrier
+            {
+                SType = StructureType.BufferMemoryBarrier,
+                SrcAccessMask = AccessFlags.TransferWriteBit,
+                DstAccessMask = AccessFlags.ShaderReadBit,
+                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                Buffer = deviceBuffer,
+                Offset = 0,
+                Size = size
+            };
+            _vk.CmdPipelineBarrier(commandBuffer,
+                PipelineStageFlags.TransferBit, PipelineStageFlags.ComputeShaderBit,
+                0, 0, null, 1, &barrier, 0, null);
         });
 
         _vk.DestroyBuffer(_device, staging, null);
@@ -1362,6 +1382,12 @@ public unsafe class VulkanRenderPanel : Panel
         _vk.CmdPipelineBarrier(_commandBuffer,
             PipelineStageFlags.TransferBit, PipelineStageFlags.ComputeShaderBit,
             0, 0, null, 0, null, 1, &preDispatchBarrier);
+
+        var accumulationBarrier = CreateImageBarrier(_accumImage, ImageLayout.General, ImageLayout.General,
+            AccessFlags.ShaderWriteBit, AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
+        _vk.CmdPipelineBarrier(_commandBuffer,
+            PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.ComputeShaderBit,
+            0, 0, null, 0, null, 1, &accumulationBarrier);
 
         _vk.CmdBindPipeline(_commandBuffer, PipelineBindPoint.Compute, _computePipeline);
         var descriptorSet = _descriptorSet;

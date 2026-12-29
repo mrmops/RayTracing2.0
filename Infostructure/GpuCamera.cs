@@ -10,7 +10,7 @@ namespace RayTracing2._0.Infostructure;
 // Matrix4x4 в System.Numerics хранится по строкам, а GLSL читает mat4 по столбцам, так что
 // в шейдере матрица оказывается транспонированной и `rotation * vec4(dir, 0)` даёт ровно
 // Vector3.Transform(dir, rotation) из C#.
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 4, Size = 144)]
 public struct GpuCamera
 {
     public Matrix4x4 Rotation;
