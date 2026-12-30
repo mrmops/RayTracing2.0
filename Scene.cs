@@ -345,47 +345,48 @@ public class Scene
         //    )
         //),
 
-        // // Комната: вся сцена живёт внутри неё (камера стартует в (0,0,0) — стена в
-        // // единице позади неё), стены текстурированные, пол — жёлтая сфера-«земля»
-        // // в конце списка. Размер 8: при большей комнате свет с затуханием 1/d²
-        // // просто не дотягивался до стен, и они тонули в темноте. Параметры — плоский
-        // // матовый: у parameters3.tga канал reflect ненулевой, и стены превращались
-        // // в зеркала с бесконечными повторами сцены.
-        // new Cube(
-        //     new TextureMaterial("Textures/colors.tga", "Textures/normals.tga", TextureMaterial.FlatParamsImage(0.1f)),
-        //     8,
-        //     new Vector3(0, 0, 5)
-        // ),
-        //
-        // // Зеркальный куб: reflect=1, глянец 0.95 — отражает модель и цветные кубы
-        // // перед собой (стоит глубже них, иначе в кадре был бы просто белым:
-        // // отражать ему было бы нечего, кроме пустой передней стены).
-        // new Cube(
-        //     new TextureMaterial(SolidColor(new Rgba32(255, 255, 255)), ParamsImage(255, 0.95f, 0, 255)),
-        //     2,
-        //     new Vector3(-2f, 0, 6.5f)
-        // ),
-        //
-        // // Стеклянный куб напротив: refractive = 200/255*2 ≈ 1.57, absorption = 0.05 —
-        // // преломление фона, Френель по рёбрам, лёгкое голубое тонирование сквозь него.
-        // new Cube(
-        //     new TextureMaterial(SolidColor(new Rgba32(220, 240, 255)), ParamsImage(0, 0.9f, 200, 13)),
-        //     2,
-        //     new Vector3(2f, 0, 6.5f)
-        // ),
-        //
-        // // Глянцевые цветные кубы на полу: диффузный цвет + белый блик, на них же видны
-        // // мягкие тени от источника с радиусом.
-        // new Cube(
-        //     new TextureMaterial(SolidColor(new Rgba32(200, 30, 30)), ParamsImage(0, 0.8f, 0, 255)),
-        //     1,
-        //     new Vector3(-1f, -0.5f, 4f)
-        // ),
-        // new Cube(
-        //     new TextureMaterial(SolidColor(new Rgba32(30, 170, 60)), ParamsImage(0, 0.8f, 0, 255)),
-        //     1,
-        //     new Vector3(1f, -0.5f, 4.3f)
-        // ),
+        // Комната: вся сцена живёт внутри неё (камера стартует в (0,0,0) — стена в
+        // единице позади неё), стены текстурированные, пол — жёлтая сфера-«земля»
+        // в конце списка. Размер 8: при большей комнате свет с затуханием 1/d²
+        // просто не дотягивался до стен, и они тонули в темноте. Параметры — плоский
+        // матовый: у parameters3.tga канал reflect ненулевой, и стены превращались
+        // в зеркала с бесконечными повторами сцены.
+        new Cube(
+            new TextureMaterial(SolidColor(new Rgba32(255, 255, 255)), ParamsImage(255, 0.95f, 0, 255)),
+            // new TextureMaterial("Textures/colors.tga", "Textures/normals.tga", TextureMaterial.FlatParamsImage(0.1f)),
+            8,
+            new Vector3(0, 0, 5)
+        ),
+        
+        // Зеркальный куб: reflect=1, глянец 0.95 — отражает модель и цветные кубы
+        // перед собой (стоит глубже них, иначе в кадре был бы просто белым:
+        // отражать ему было бы нечего, кроме пустой передней стены).
+        new Cube(
+            new TextureMaterial(SolidColor(new Rgba32(255, 255, 255)), ParamsImage(255, 0.95f, 0, 255)),
+            2,
+            new Vector3(-2f, 0, 6.5f)
+        ),
+        
+        // Стеклянный куб напротив: refractive = 200/255*2 ≈ 1.57, absorption = 0.05 —
+        // преломление фона, Френель по рёбрам, лёгкое голубое тонирование сквозь него.
+        new Cube(
+            new TextureMaterial(SolidColor(new Rgba32(220, 240, 255)), ParamsImage(0, 0.9f, 200, 13)),
+            2,
+            new Vector3(2f, 0, 6.5f)
+        ),
+        
+        // Глянцевые цветные кубы на полу: диффузный цвет + белый блик, на них же видны
+        // мягкие тени от источника с радиусом.
+        new Cube(
+            new TextureMaterial(SolidColor(new Rgba32(200, 30, 30)), ParamsImage(0, 0.8f, 0, 255)),
+            1,
+            new Vector3(-1f, -0.5f, 4f)
+        ),
+        new Cube(
+            new TextureMaterial(SolidColor(new Rgba32(30, 170, 60)), ParamsImage(0, 0.8f, 0, 255)),
+            1,
+            new Vector3(1f, -0.5f, 4.3f)
+        ),
 
         // new Prism(
         //     2,
@@ -398,17 +399,17 @@ public class Scene
         //     )
         // ),
 
-        // new Sphere(
-        //     new Vector3(2, 0, 4),
-        //     1,
-        //     new CustomMaterial(
-        //         VecColor.FromColor(Color.Transparent),
-        //         1,
-        //         500,
-        //         0,
-        //         1
-        //     )
-        // ),
+        new Sphere(
+            new Vector3(2, 0, 4),
+            1,
+            new CustomMaterial(
+                VecColor.FromColor(Color.Transparent),
+                1,
+                500,
+                0,
+                1
+            )
+        ),
 
         new Sphere(
             new Vector3(0, -5001, 0),

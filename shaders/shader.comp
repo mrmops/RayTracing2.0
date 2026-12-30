@@ -221,6 +221,58 @@ bool IntersectBounds(vec3 ro, vec3 invDir, vec3 boundsMin, vec3 boundsMax, float
     return tNear <= tFar && tFar > 0.0 && tNear < maxT;
 }
 
+// LOD для явного сэмплинга текстур в дивергентном пути (см. комментарий у AlphaAt):
+// неявные производные внутри BVH-обхода недоопределены, а простой LOD 0 даёт промах
+// фильтрации для мелких деталей и алиасинг на дальнем расстоянии. Считаем уровень mip из
+// экранного размера треугольника: 1 тексел ≈ 1 пиксель (texels/px = N * (maxUvSpan / maxSidePx),
+// где maxSidePx — экранная длина самой длинной стороны, maxUvSpan — максимальный барицентрический
+// шаг UV, N — число текселей на единицу UV).
+// UVs хранятся в диапазоне -1..1, в текстуре адресуются 0..1 (как в AlphaAt).
+// Точный расчёт требует проекции вершин, которая недоступна, пока триангула не найдена, —
+// поэтому возвращать 0 (самый резкий мип), если вершина за камерой или треугольник вырожден.
+float ScreenSpaceLod(GpuTriangle tri, int textureIndex)
+{
+    vec2 size = imageSize(outImage);
+    float width = float(size.x);
+    float height = float(size.y);
+
+    vec3 ro = camera.position.xyz;
+    vec3 v[3] = vec3[](tri.v0, tri.v1, tri.v2);
+
+    // Камера — только вращение (без сдвига); transpose(camera.rotation) — обратное
+    // преобразование, viewDelta — вектор «вершина - камера» в view-пространстве.
+    // Вершина позади камеры (view.z <= 0) — экранный размер недоступен, даём 0.
+    vec2 p[3];
+    for (int i = 0; i < 3; i++)
+    {
+        vec3 viewDelta = (transpose(camera.rotation) * vec4(v[i] - ro, 0.0)).xyz;
+        if (viewDelta.z < 1e-5) return 0.0;
+        float sx = (viewDelta.x / viewDelta.z) * height + 0.5 * width;
+        float sy = -(viewDelta.y / viewDelta.z) * height + 0.5 * height;
+        p[i] = vec2(sx, sy);
+    }
+
+    float maxSide = max(max(distance(p[0], p[1]), distance(p[1], p[2])), distance(p[2], p[0]));
+    if (maxSide < 1e-3) return 0.0;
+
+    vec2 uvSpan0 = vec2(tri.u0, tri.tv0) * 0.5 + 0.5;
+    vec2 uvSpan1 = vec2(tri.u1, tri.tv1) * 0.5 + 0.5;
+    vec2 uvSpan2 = vec2(tri.u2, tri.tv2) * 0.5 + 0.5;
+    float maxUvSpan = max(max(distance(uvSpan0, uvSpan1), distance(uvSpan1, uvSpan2)), distance(uvSpan2, uvSpan0));
+    if (maxUvSpan < 1e-6) return 0.0;
+
+    // uvPerPixel — доля UV, приходящаяся на 1 экранный пиксель вдоль самой длинной стороны.
+    float uvPerPixel = maxUvSpan / maxSide;
+
+    // N = число текселей на единицу UV. Для 2D-текстуры, залитой во всё UV-пространство,
+    // N = max(ширина, высота) (предполагаем квадратный кадр 1:1 по U и V).
+    ivec2 texelCount = textureSize(textures[nonuniformEXT(textureIndex)], 0);
+    float texelsPerPixel = uvPerPixel * float(max(texelCount.x, texelCount.y));
+
+    // level = log2(texels/px): 0 — один тексел на пиксель, выше — мельче тексели.
+    return clamp(log2(texelsPerPixel), 0.0, 14.0);
+}
+
 // Альфа карты цвета в точке попадания. Сэмплинг строго с LOD 0: texture() с неявными
 // производными внутри дивергентного обхода BVH получает мусорный mip (потоки квада
 // выходят из цикла в разное время), а размытый мип усредняет альфу — волосяная
@@ -245,10 +297,20 @@ bool TriangleTransparent(int triIndex, vec2 bary)
 {
     GpuTriangle tri = triangleBuffer.triangles[triIndex];
     GpuMaterial mat = materialBuffer.materials[tri.materialIndex];
+
+    // BLEND-материалы (дробная прозрачность) отбраковываются только полностью пустыми
+    // текселами: частично прозрачные текселы — это попадание, а не промах (дробную
+    // прозрачность обходит сквозной луч в Trace). αCutoff у BLEND — -1, общий ранний
+    // выход для него не годится.
+    if (mat.blend > 0.5)
+    {
+        if (mat.colorTexture < 0) return false;
+        return AlphaAt(tri, mat, bary) < 0.003;
+    }
+
     if (mat.alphaCutoff < 0.0 || mat.colorTexture < 0) return false;
 
     float alpha = AlphaAt(tri, mat, bary);
-    if (mat.blend > 0.5) return alpha < 0.003;
     return alpha < mat.alphaCutoff;
 }
 
@@ -554,7 +616,8 @@ vec3 ArbitraryPerpendicular(vec3 normal)
 // зеркальных UV-островов.
 vec3 PerturbNormal(vec3 normal, GpuTriangle tri, vec2 uv0, vec2 uv1, vec2 uv2, vec2 texUv, int normalTexture)
 {
-    vec3 sample3 = texture(textures[nonuniformEXT(normalTexture)], texUv).xyz;
+    float lod = ScreenSpaceLod(tri, normalTexture);
+    vec3 sample3 = textureLod(textures[nonuniformEXT(normalTexture)], texUv, lod).xyz;
     vec3 tangentNormal = sample3 * 2.0 - 1.0;
 
     vec3 edgeAb = tri.v1 - tri.v0;
@@ -677,6 +740,13 @@ vec3 Trace(vec3 ro, vec3 rd)
         float specularExp;
         float absorption;
         float refractive;
+        // Дробная прозрачность BLEND-материала (1.0 — непрозрачный). Луч делится на две доли:
+        // alpha освещает собственную поверхность, (1 - alpha) продолжается сквозным лучом.
+        float blendAlpha = 1.0;
+        // Карточка-волос? BLEND-карточек (волосы, ресницы) и MASK-cutout — только тонкие
+        // полупрозрачные карточки. Шейдинг у них — диффуз + слабый блик, а не широкое
+        // глянцевое «сияние» (иначе волосы читаются как шерсть).
+        bool isCardHair = false;
 
         if (bestSphere >= 0)
         {
@@ -713,9 +783,26 @@ vec3 Trace(vec3 ro, vec3 rd)
             // UV хранятся в диапазоне -1..1 (так их готовит импортер), текстура адресуется 0..1.
             vec2 texUv = (uv0 * w + uv1 * bestBary.x + uv2 * bestBary.y) * 0.5 + 0.5;
 
+            // BLEND: альфа берётся из карты цвета (стандарт glTF — baseColor.a).
+            if (mat.blend > 0.5)
+            {
+                blendAlpha = mat.colorTexture >= 0 ? AlphaAt(tri, mat, bestBary) : 1.0;
+            }
+            // MASK-волосы: в шейдинге — soft-alpha (alpha-to-coverage), а не бинарная
+            // оценка. Фильтрованный (mip, экранный LOD) альфа-канал даёт плавный край
+            // нити вместо рубленого двоичного силуэта; бинарный отсев в TriangleTransparent
+            // (hit/shadow) остаётся на LOD 0, см. комментарий у AlphaAt.
+            else if (mat.alphaCutoff >= 0.0 && mat.colorTexture >= 0)
+            {
+                float lod = ScreenSpaceLod(tri, mat.colorTexture);
+                blendAlpha = textureLod(textures[nonuniformEXT(mat.colorTexture)], texUv, lod).a;
+            }
+            isCardHair = mat.blend > 0.5 || mat.alphaCutoff >= 0.0;
+
             if (mat.paramsTexture >= 0)
             {
-                vec4 parameters = texture(textures[nonuniformEXT(mat.paramsTexture)], texUv);
+                float lod = ScreenSpaceLod(tri, mat.paramsTexture);
+                vec4 parameters = textureLod(textures[nonuniformEXT(mat.paramsTexture)], texUv, lod);
                 reflectCoef = parameters.r;
                 specularExp = MinSpecularExponent + parameters.g * (MaxSpecularExponent - MinSpecularExponent);
                 refractive = parameters.b * 2.0;
@@ -724,7 +811,8 @@ vec3 Trace(vec3 ro, vec3 rd)
 
             if (mat.colorTexture >= 0)
             {
-                albedo = texture(textures[nonuniformEXT(mat.colorTexture)], texUv).rgb;
+                float lod = ScreenSpaceLod(tri, mat.colorTexture);
+                albedo = textureLod(textures[nonuniformEXT(mat.colorTexture)], texUv, lod).rgb;
             }
 
             if (mat.normalTexture >= 0)
@@ -766,6 +854,16 @@ vec3 Trace(vec3 ro, vec3 rd)
         float refractWeight = (1.0 - reflectCoef) * transmission * (1.0 - fresnel);
         float directWeight = (1.0 - reflectCoef) * absorption;
 
+        // Тюнинг волос: широкое глянцевое «сияние» (широкий lobe при низком exponent)
+        // заставляло нить читаться как шерсть. Жёсткий потолок экспоненты + слабая
+        // доля блика = тонкий аккуратный sheen вдоль нити.
+        float specularScale = 1.0;
+        if (isCardHair)
+        {
+            specularExp = max(specularExp, 32.0);
+            specularScale = 0.3;
+        }
+
         if (directWeight > 0.003)
         {
             vec3 diffuse;
@@ -777,7 +875,7 @@ vec3 Trace(vec3 ro, vec3 rd)
             ComputeLighting(point, normal, offsetNormal, -ray.rd, specularExp,
                 iterations <= 1, seed, diffuse, specular);
 
-            result += effectiveWeight * directWeight * (albedo * diffuse + specular);
+            result += effectiveWeight * blendAlpha * directWeight * (albedo * diffuse + specular * specularScale);
         }
 
         if (reflectWeight > 0.01 && sp < BounceStackSize)
@@ -788,12 +886,12 @@ vec3 Trace(vec3 ro, vec3 rd)
             stack[sp] = Bounce(
                 point + offsetNormal * Epsilon,
                 reflect(ray.rd, normal),
-                effectiveWeight * reflectWeight * albedo,
+                effectiveWeight * blendAlpha * reflectWeight * albedo,
                 vec3(1.0), 0.0);
             sp++;
         }
 
-        if (refractWeight > 0.01 && sp < BounceStackSize)
+        if (refractWeight > 0.01 && blendAlpha >= 0.99 && sp < BounceStackSize)
         {
             bool entering = dot(ray.rd, outwardNormal) < 0.0;
             vec3 refractionNormal = entering ? outwardNormal : -outwardNormal;
@@ -820,6 +918,20 @@ vec3 Trace(vec3 ro, vec3 rd)
                     albedo, absorption);
                 sp++;
             }
+        }
+
+        // Сквозной луч для BLEND-карточки (волосы, ресницы): прозрачная доля луча (1 - alpha)
+        // проходит сквозь карточку неизменной — точка старта на самой поверхности, луч
+        // проверяет её же в следующей итерации, но t < Epsilon не засчитывается.
+        float throughWeight = 1.0 - blendAlpha;
+        if (throughWeight > 0.01 && sp < BounceStackSize)
+        {
+            stack[sp] = Bounce(
+                point,
+                ray.rd,
+                effectiveWeight * throughWeight,
+                vec3(1.0), 0.0);
+            sp++;
         }
     }
 
