@@ -33,6 +33,7 @@ public partial class Form1 : Form
         // On shown: import models from output 3dobj/friren folder (if present) on background thread, then start render thread
         Shown += async (_, __) =>
         {
+            
             try
             {
                 var baseDir = AppContext.BaseDirectory;

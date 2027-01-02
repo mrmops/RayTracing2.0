@@ -65,6 +65,7 @@
     <Content Include="shaders\shader.comp">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
+    <None Remove="app_err.log" />
   </ItemGroup>
   <ItemGroup>
       <Content Include="Textures\*.*">
