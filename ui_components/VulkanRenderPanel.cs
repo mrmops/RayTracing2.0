@@ -118,6 +118,9 @@ public unsafe class VulkanRenderPanel : Panel
     private DeviceMemory _triangleBufferMemory;
     private Buffer _nodeBuffer;
     private DeviceMemory _nodeBufferMemory;
+    // Бокс квантования границ узлов BVH (binding 9): два vec4 — min/max.
+    private Buffer _sceneBoundsBuffer;
+    private DeviceMemory _sceneBoundsBufferMemory;
     private Buffer _materialBuffer;
     private DeviceMemory _materialBufferMemory;
     private Buffer _lightBuffer;
@@ -631,7 +634,7 @@ public unsafe class VulkanRenderPanel : Panel
 
     private void CreateDescriptors()
     {
-        const int bindingCount = 9;
+        const int bindingCount = 10;
         var bindings = stackalloc DescriptorSetLayoutBinding[bindingCount];
         for (uint i = 0; i < bindingCount; i++)
         {
@@ -641,7 +644,7 @@ public unsafe class VulkanRenderPanel : Panel
                 DescriptorCount = 1,
                 StageFlags = ShaderStageFlags.ComputeBit,
                 // 0 и 8 — storage image (холст и буфер накопления), 1 — UBO камеры,
-                // 2..5 и 7 — SSBO сцены, 6 — текстуры
+                // 2..5, 7 и 9 — SSBO сцены, 6 — текстуры
                 DescriptorType = i == 0 || i == 8 ? DescriptorType.StorageImage
                     : i == 1 ? DescriptorType.UniformBuffer
                     : i == 6 ? DescriptorType.CombinedImageSampler
@@ -662,7 +665,7 @@ public unsafe class VulkanRenderPanel : Panel
         var poolSizes = stackalloc DescriptorPoolSize[4];
         poolSizes[0] = new DescriptorPoolSize { Type = DescriptorType.StorageImage, DescriptorCount = 2 };
         poolSizes[1] = new DescriptorPoolSize { Type = DescriptorType.UniformBuffer, DescriptorCount = 1 };
-        poolSizes[2] = new DescriptorPoolSize { Type = DescriptorType.StorageBuffer, DescriptorCount = 5 };
+        poolSizes[2] = new DescriptorPoolSize { Type = DescriptorType.StorageBuffer, DescriptorCount = 6 };
         poolSizes[3] = new DescriptorPoolSize { Type = DescriptorType.CombinedImageSampler, DescriptorCount = MaxTextures };
 
         var poolInfo = new DescriptorPoolCreateInfo
@@ -714,6 +717,7 @@ public unsafe class VulkanRenderPanel : Panel
         var sphereInfo = new DescriptorBufferInfo { Buffer = _sphereBuffer, Offset = 0, Range = Vk.WholeSize };
         var triangleInfo = new DescriptorBufferInfo { Buffer = _triangleBuffer, Offset = 0, Range = Vk.WholeSize };
         var nodeInfo = new DescriptorBufferInfo { Buffer = _nodeBuffer, Offset = 0, Range = Vk.WholeSize };
+        var sceneBoundsInfo = new DescriptorBufferInfo { Buffer = _sceneBoundsBuffer, Offset = 0, Range = Vk.WholeSize };
         var materialInfo = new DescriptorBufferInfo { Buffer = _materialBuffer, Offset = 0, Range = Vk.WholeSize };
         var lightInfo = new DescriptorBufferInfo { Buffer = _lightBuffer, Offset = 0, Range = Vk.WholeSize };
 
@@ -732,7 +736,7 @@ public unsafe class VulkanRenderPanel : Panel
             };
         }
 
-        var writes = stackalloc WriteDescriptorSet[9];
+        var writes = stackalloc WriteDescriptorSet[10];
         writes[0] = new WriteDescriptorSet
         {
             SType = StructureType.WriteDescriptorSet,
@@ -803,7 +807,17 @@ public unsafe class VulkanRenderPanel : Panel
                 PBufferInfo = bufferInfos[4]
             };
 
-            _vk.UpdateDescriptorSets(_device, 9, writes, 0, null);
+            writes[9] = new WriteDescriptorSet
+            {
+                SType = StructureType.WriteDescriptorSet,
+                DstSet = _descriptorSet,
+                DstBinding = 9,
+                DescriptorCount = 1,
+                DescriptorType = DescriptorType.StorageBuffer,
+                PBufferInfo = &sceneBoundsInfo
+            };
+
+            _vk.UpdateDescriptorSets(_device, 10, writes, 0, null);
         }
     }
 
@@ -963,6 +977,9 @@ public unsafe class VulkanRenderPanel : Panel
             out _triangleBuffer, out _triangleBufferMemory);
         CreateDeviceLocalBuffer(scene.BvhNodes, BufferUsageFlags.StorageBufferBit,
             out _nodeBuffer, out _nodeBufferMemory);
+        // Бокс квантования границ узлов — один элемент, даже если треугольников нет.
+        CreateDeviceLocalBuffer(new[] { scene.Bounds }, BufferUsageFlags.StorageBufferBit,
+            out _sceneBoundsBuffer, out _sceneBoundsBufferMemory);
         CreateDeviceLocalBuffer(scene.Materials, BufferUsageFlags.StorageBufferBit,
             out _materialBuffer, out _materialBufferMemory);
         CreateDeviceLocalBuffer(scene.Lights, BufferUsageFlags.StorageBufferBit,
@@ -1652,6 +1669,7 @@ public unsafe class VulkanRenderPanel : Panel
         DestroyBufferAndMemory(ref _sphereBuffer, ref _sphereBufferMemory);
         DestroyBufferAndMemory(ref _triangleBuffer, ref _triangleBufferMemory);
         DestroyBufferAndMemory(ref _nodeBuffer, ref _nodeBufferMemory);
+        DestroyBufferAndMemory(ref _sceneBoundsBuffer, ref _sceneBoundsBufferMemory);
         DestroyBufferAndMemory(ref _materialBuffer, ref _materialBufferMemory);
         DestroyBufferAndMemory(ref _lightBuffer, ref _lightBufferMemory);
     }

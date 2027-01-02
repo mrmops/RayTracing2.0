@@ -297,7 +297,7 @@ public class Scene
         }
 
         var triangleArray = triangles.ToArray();
-        var nodes = GpuBvhBuilder.Build(triangleArray);
+        var nodes = GpuBvhBuilder.Build(triangleArray, out var bounds);
 
         Console.WriteLine($"GPU scene: {spheres.Count} spheres, {triangleArray.Length} triangles, {nodes.Length} BVH nodes, {materials.Count} materials, {textures.Count} textures, {lights.Count} lights");
 
@@ -307,6 +307,7 @@ public class Scene
             Materials = materials.ToArray(),
             Triangles = triangleArray,
             BvhNodes = nodes,
+            Bounds = bounds,
             Textures = textures.ToArray(),
             Lights = lights.ToArray()
         };

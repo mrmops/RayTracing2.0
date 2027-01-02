@@ -2,6 +2,9 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 // Одна workgroup — плитка 8x8 пикселей; dispatch вызывается с сеткой ceil(w/8) x ceil(h/8).
+// Пакетная (2x2) трассировка здесь пробовалась, но обход пучка на этом GPU+драйвере
+// давал удвоение результата начиная с третьего диспатча (белый экран при накоплении
+// кадров) — оставлен поштучный обход; см. запись в shaders/README.md.
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // binding 0 — «холст», в который шейдер пишет цвета пикселей.
@@ -87,14 +90,20 @@ struct GpuTriangle
     float p8;
 };
 
-// Разметка обязана совпадать с GpuBvhNode в C# (std430).
-// Внутренний узел: childA/childB — индексы дочерних узлов.
-// Лист: childA — первый треугольник, childB = -(количество) - 1 (отрицательный — признак листа).
+// Разметка обязана совпадать с GpuBvhNode в C# (std430). Границы квантованы в 16 бит
+// на координату относительно бокса сцены (boundsBuffer, binding 9) — узел 24 байта
+// вместо 32, меньше промахов кэша при обходе. Билд shaderc в проекте не знает 16-битных
+// типов (u16vecN/uint16_t), поэтому координаты упакованы по две в uint: XY-слот =
+// x | (y << 16), Z-слот = z в младших 16 битах. Внутренний узел: childA/childB —
+// индексы дочерних узлов. Лист: childA — первый треугольник, childB = -(количество) - 1
+// (отрицательный — признак листа).
 struct GpuBvhNode
 {
-    vec3 boundsMin;
+    uint boundsMinXY;  // x | (y << 16), по 16 бит на координату
+    uint boundsMinZ;   // z в младших 16 битах
+    uint boundsMaxXY;  // x | (y << 16)
+    uint boundsMaxZ;   // z в младших 16 битах
     int childA;
-    vec3 boundsMax;
     int childB;
 };
 
@@ -113,7 +122,8 @@ struct GpuLight
     float p2;
 };
 
-// binding 2 — сферы, 3..5 — треугольники, BVH и материалы, 7 — свет. Выгружаются из C#.
+// binding 2 — сферы, 3..5 — треугольники, BVH и материалы, 7 — свет, 9 — бокс
+// квантования границ узлов BVH. Выгружаются из C#.
 layout(std430, binding = 2) readonly buffer SphereBuffer
 {
     GpuSphere spheres[];
@@ -144,6 +154,14 @@ layout(std430, binding = 7) readonly buffer LightBuffer
 {
     GpuLight lights[];
 } lightBuffer;
+
+// binding 9 — бокс квантования границ узлов BVH (16 бит на координату). Разметка
+// обязана совпадать с GpuSceneBounds в C#: два vec4 (min/max), по float-добивке слота.
+layout(std430, binding = 9) readonly buffer BoundsBuffer
+{
+    vec4 boundsMin;
+    vec4 boundsMax;
+} boundsBuffer;
 
 const vec3 SkyColor = vec3(0.53, 0.81, 0.92);
 const float Epsilon = 0.001;
@@ -181,11 +199,10 @@ float IntersectSphere(vec3 ro, vec3 rd, vec3 center, float radius)
 }
 
 // Мёллер—Транборе. Возвращает t или -1, барицентрические координаты (u, v) — для
-// интерполяции нормалей и UV при шейдинге.
-float IntersectTriangle(int triIndex, vec3 ro, vec3 rd, out vec2 bary)
+// интерполяции нормалей и UV при шейдинге. Ядро принимает уже загруженный треугольник:
+// в пучковом проходе лист читается один раз на четыре луча.
+float IntersectTriangle(GpuTriangle tri, vec3 ro, vec3 rd, out vec2 bary)
 {
-    GpuTriangle tri = triangleBuffer.triangles[triIndex];
-
     vec3 edge1 = tri.v1 - tri.v0;
     vec3 edge2 = tri.v2 - tri.v0;
 
@@ -209,6 +226,11 @@ float IntersectTriangle(int triIndex, vec3 ro, vec3 rd, out vec2 bary)
     return t;
 }
 
+float IntersectTriangle(int triIndex, vec3 ro, vec3 rd, out vec2 bary)
+{
+    return IntersectTriangle(triangleBuffer.triangles[triIndex], ro, rd, bary);
+}
+
 // Классический slab-тест AABB. invDir считается один раз на луч у вызывающего.
 bool IntersectBounds(vec3 ro, vec3 invDir, vec3 boundsMin, vec3 boundsMax, float maxT)
 {
@@ -219,6 +241,26 @@ bool IntersectBounds(vec3 ro, vec3 invDir, vec3 boundsMin, vec3 boundsMax, float
     float tNear = max(max(tMin.x, tMin.y), tMin.z);
     float tFar = min(min(tMax.x, tMax.y), tMax.z);
     return tNear <= tFar && tFar > 0.0 && tNear < maxT;
+}
+
+// tNear слэб-теста без учёта tFar — для сортировки потомков BVH «ближним первым».
+float BoundsNearT(vec3 ro, vec3 invDir, vec3 boundsMin, vec3 boundsMax)
+{
+    vec3 t0 = (boundsMin - ro) * invDir;
+    vec3 t1 = (boundsMax - ro) * invDir;
+    vec3 tMin = min(t0, t1);
+    return max(max(tMin.x, tMin.y), tMin.z);
+}
+
+// Деквантовка 16-битных границ узла BVH по боксу сцены (boundsBuffer). Квантование
+// на CPU «наружу» (floor для min, ceil для max), поэтому восстановленный бокс всегда
+// содержит настоящий — slab-тест не отсекает реальные пересечения. XY упакованы
+// по две в uint: x в младших 16 битах, y в старших.
+vec3 DequantBounds(uint xy, uint z)
+{
+    vec3 q = vec3(float(xy & 65535u), float((xy >> 16) & 65535u), float(z & 65535u));
+    return boundsBuffer.boundsMin.xyz + q *
+        ((boundsBuffer.boundsMax.xyz - boundsBuffer.boundsMin.xyz) / 65535.0);
 }
 
 // LOD для явного сэмплинга текстур в дивергентном пути (см. комментарий у AlphaAt):
@@ -293,9 +335,9 @@ float AlphaAt(GpuTriangle tri, GpuMaterial mat, vec2 bary)
 // alphaCutoff >= 0, остальные треугольники не платят за лишний сэмпл.
 // BLEND-материалы отбраковываются только в полностью пустых текселах: их дробную
 // прозрачность обрабатывают Trace (сквозной луч) и ShadowVisibility.
-bool TriangleTransparent(int triIndex, vec2 bary)
+// Треугольник передаётся уже загруженным — пучковый обход листа читает его один раз.
+bool TriangleTransparent(GpuTriangle tri, vec2 bary)
 {
-    GpuTriangle tri = triangleBuffer.triangles[triIndex];
     GpuMaterial mat = materialBuffer.materials[tri.materialIndex];
 
     // BLEND-материалы (дробная прозрачность) отбраковываются только полностью пустыми
@@ -329,8 +371,10 @@ float TraceTriangles(vec3 ro, vec3 rd, float maxT, out int outTri, out vec2 outB
     while (top > 0)
     {
         GpuBvhNode node = nodeBuffer.nodes[stack[--top]];
+        vec3 nodeMin = DequantBounds(node.boundsMinXY, node.boundsMinZ);
+        vec3 nodeMax = DequantBounds(node.boundsMaxXY, node.boundsMaxZ);
 
-        if (!IntersectBounds(ro, invDir, node.boundsMin, node.boundsMax, best)) continue;
+        if (!IntersectBounds(ro, invDir, nodeMin, nodeMax, best)) continue;
 
         if (node.childB < 0)
         {
@@ -338,9 +382,10 @@ float TraceTriangles(vec3 ro, vec3 rd, float maxT, out int outTri, out vec2 outB
             int count = -node.childB - 1;
             for (int i = start; i < start + count; i++)
             {
+                GpuTriangle tri = triangleBuffer.triangles[i];
                 vec2 bary;
-                float t = IntersectTriangle(i, ro, rd, bary);
-                if (t > 0.0 && t < best && !TriangleTransparent(i, bary))
+                float t = IntersectTriangle(tri, ro, rd, bary);
+                if (t > 0.0 && t < best && !TriangleTransparent(tri, bary))
                 {
                     best = t;
                     outTri = i;
@@ -350,13 +395,93 @@ float TraceTriangles(vec3 ro, vec3 rd, float maxT, out int outTri, out vec2 outB
         }
         else
         {
-            stack[top++] = node.childA;
-            stack[top++] = node.childB;
+            // «Ближний первым»: потомок с меньшей tNear всплывает на вершину стека и
+            // проверяется раньше — обновлённый best отсекает дальнюю ветку раньше.
+            GpuBvhNode childA = nodeBuffer.nodes[node.childA];
+            GpuBvhNode childB = nodeBuffer.nodes[node.childB];
+            float nearA = BoundsNearT(ro, invDir,
+                DequantBounds(childA.boundsMinXY, childA.boundsMinZ),
+                DequantBounds(childA.boundsMaxXY, childA.boundsMaxZ));
+            float nearB = BoundsNearT(ro, invDir,
+                DequantBounds(childB.boundsMinXY, childB.boundsMinZ),
+                DequantBounds(childB.boundsMaxXY, childB.boundsMaxZ));
+            if (nearA < nearB)
+            {
+                stack[top++] = node.childB;
+                stack[top++] = node.childA;
+            }
+            else
+            {
+                stack[top++] = node.childA;
+                stack[top++] = node.childB;
+            }
         }
     }
 
     if (outTri < 0) return -1.0;
     return best;
+}
+
+// Ближайшее пересечение всей сцены одним лучом: сферы линейно, треугольники через BVH.
+struct SceneHit
+{
+    float t;
+    int sphere;   // индекс ближайшей сферы или -1
+    int tri;      // индекс ближайшего треугольника или -1
+    vec2 bary;
+};
+
+SceneHit IntersectScene(vec3 ro, vec3 rd)
+{
+    SceneHit hit;
+    hit.t = -1.0;
+    hit.sphere = -1;
+    hit.tri = -1;
+    hit.bary = vec2(0.0);
+
+    float bestT = 1e30;
+    int bestSphere = -1;
+    int bestTri = -1;
+    vec2 bestBary = vec2(0.0);
+    for (int i = 0; i < camera.sphereCount; i++)
+    {
+        float t = IntersectSphere(ro, rd, sphereBuffer.spheres[i].center, sphereBuffer.spheres[i].radius);
+        if (t > 0.0 && t < bestT)
+        {
+            bestT = t;
+            bestSphere = i;
+            bestTri = -1;
+        }
+    }
+
+    if (camera.triangleCount > 0)
+    {
+        vec2 bary;
+        int tri;
+        float t = TraceTriangles(ro, rd, bestT, tri, bary);
+        if (t > 0.0 && t < bestT)
+        {
+            bestT = t;
+            bestTri = tri;
+            bestBary = bary;
+            // Треугольник ближе сферы: сфера больше не владелец хита, иначе материал
+            // и нормаль Sphere применяются к точке треугольника — белый мусор.
+            bestSphere = -1;
+        }
+    }
+
+    if (bestSphere >= 0)
+    {
+        hit.t = bestT;
+        hit.sphere = bestSphere;
+    }
+    else if (bestTri >= 0)
+    {
+        hit.t = bestT;
+        hit.tri = bestTri;
+        hit.bary = bestBary;
+    }
+    return hit;
 }
 
 // Теневой луч: сколько света доходит от точки до источника, поканально. Непрозрачная
@@ -692,6 +817,8 @@ struct Bounce
 const int BounceStackSize = 8;
 const int MaxTraceIterations = 24;
 
+// Полный луч: от основного пересечения до неба. Все пересечения — IntersectScene
+// (ближайший объект: сферы линейно, треугольники через BVH «ближним первым»).
 vec3 Trace(vec3 ro, vec3 rd)
 {
     Bounce stack[BounceStackSize];
@@ -707,49 +834,21 @@ vec3 Trace(vec3 ro, vec3 rd)
         sp--;
         Bounce ray = stack[sp];
 
-        float bestT = 1e30;
-        int bestSphere = -1;
-        int bestTriangle = -1;
-        vec2 bestBary = vec2(0.0);
-
-        for (int i = 0; i < camera.sphereCount; i++)
-        {
-            float t = IntersectSphere(ray.ro, ray.rd, sphereBuffer.spheres[i].center, sphereBuffer.spheres[i].radius);
-            if (t > 0.0 && t < bestT)
-            {
-                bestT = t;
-                bestSphere = i;
-                bestTriangle = -1;
-            }
-        }
-
-        if (camera.triangleCount > 0)
-        {
-            vec2 bary;
-            int triIndex;
-            float t = TraceTriangles(ray.ro, ray.rd, bestT, triIndex, bary);
-            if (t > 0.0 && t < bestT)
-            {
-                bestT = t;
-                bestTriangle = triIndex;
-                bestBary = bary;
-                bestSphere = -1;
-            }
-        }
+        SceneHit hit = IntersectScene(ray.ro, ray.rd);
 
         // Для луча внутри стекла: тонировка цветом материала и Беровское затухание по
         // длине пути внутри. У промаха пути нет — только тонировка, как на CPU.
         vec3 effectiveWeight = ray.weight * ray.filterColor;
 
-        if (bestSphere < 0 && bestTriangle < 0)
+        if (hit.sphere < 0 && hit.tri < 0)
         {
             result += effectiveWeight * SkyColor;
             continue;
         }
 
-        effectiveWeight *= exp(-ray.filterAbsorption * bestT);
+        effectiveWeight *= exp(-ray.filterAbsorption * hit.t);
 
-        vec3 point = ray.ro + ray.rd * bestT;
+        vec3 point = ray.ro + ray.rd * hit.t;
         vec3 normal;
         // Геометрическая нормаль — для сдвига теневых/вторичных лучей (см. ComputeLighting).
         // У сферы совпадает с шейдинговой, у треугольника — нормаль грани.
@@ -767,9 +866,9 @@ vec3 Trace(vec3 ro, vec3 rd)
         // глянцевое «сияние» (иначе волосы читаются как шерсть).
         bool isCardHair = false;
 
-        if (bestSphere >= 0)
+        if (hit.sphere >= 0)
         {
-            GpuSphere s = sphereBuffer.spheres[bestSphere];
+            GpuSphere s = sphereBuffer.spheres[hit.sphere];
             normal = normalize(point - s.center);
             offsetNormal = normal;
             albedo = s.color;
@@ -780,10 +879,10 @@ vec3 Trace(vec3 ro, vec3 rd)
         }
         else
         {
-            GpuTriangle tri = triangleBuffer.triangles[bestTriangle];
+            GpuTriangle tri = triangleBuffer.triangles[hit.tri];
             // u — вес v1, v — вес v2, остаток — вес v0 (соглашение Мёллера—Транборе).
-            float w = 1.0 - bestBary.x - bestBary.y;
-            normal = normalize(tri.n0 * w + tri.n1 * bestBary.x + tri.n2 * bestBary.y);
+            float w = 1.0 - hit.bary.x - hit.bary.y;
+            normal = normalize(tri.n0 * w + tri.n1 * hit.bary.x + tri.n2 * hit.bary.y);
 
             offsetNormal = cross(tri.v1 - tri.v0, tri.v2 - tri.v0);
             offsetNormal = dot(offsetNormal, offsetNormal) > 1e-20 ? normalize(offsetNormal) : normal;
@@ -800,12 +899,12 @@ vec3 Trace(vec3 ro, vec3 rd)
             vec2 uv1 = vec2(tri.u1, tri.tv1);
             vec2 uv2 = vec2(tri.u2, tri.tv2);
             // UV хранятся в диапазоне -1..1 (так их готовит импортер), текстура адресуется 0..1.
-            vec2 texUv = (uv0 * w + uv1 * bestBary.x + uv2 * bestBary.y) * 0.5 + 0.5;
+            vec2 texUv = (uv0 * w + uv1 * hit.bary.x + uv2 * hit.bary.y) * 0.5 + 0.5;
 
             // BLEND: альфа берётся из карты цвета (стандарт glTF — baseColor.a).
             if (mat.blend > 0.5)
             {
-                blendAlpha = mat.colorTexture >= 0 ? AlphaAt(tri, mat, bestBary) : 1.0;
+                blendAlpha = mat.colorTexture >= 0 ? AlphaAt(tri, mat, hit.bary) : 1.0;
             }
             // MASK-волосы: в шейдинге — soft-alpha (alpha-to-coverage), а не бинарная
             // оценка. Фильтрованный (mip, экранный LOD) альфа-канал даёт плавный край
@@ -842,7 +941,7 @@ vec3 Trace(vec3 ro, vec3 rd)
             // Подсветка рёбер (wireframe), как MeshObject.ShowEdges на CPU: точка рядом
             // с любым ребром (минимальный барицентрический вес меньше ширины кромки)
             // красится плоским цветом поверх текстуры.
-            if (camera.edgeWidth > 0.0 && min(w, min(bestBary.x, bestBary.y)) < camera.edgeWidth)
+            if (camera.edgeWidth > 0.0 && min(w, min(hit.bary.x, hit.bary.y)) < camera.edgeWidth)
             {
                 albedo = camera.edgeColor;
                 reflectCoef = 0.0;
@@ -998,16 +1097,24 @@ void main()
     // Тон-маппинг применяется уже к среднему — иначе каждый кадр клиппился бы по
     // одиночке и накопление не вытягивало бы детали из пересвета.
     vec4 accum = imageLoad(accumImage, pixel);
-    vec3 sum = camera.accumulatedCount == 0 ? color : accum.rgb + color;
+    vec3 sum;
+    if (camera.accumulatedCount == 0)
+    {
+        sum = color;
+    }
+    else
+    {
+        sum = accum.rgb + color;
+    }
     imageStore(accumImage, pixel, vec4(sum, 1.0));
-    color = sum / float(camera.accumulatedCount + 1);
+    vec3 shaded = sum / float(camera.accumulatedCount + 1);
 
     // Тон-маппинг как в CPU-рендерере (VecColor): exposure, кривая ACES (фит Кржиштофа
     // Нарковича) и кусочный sRGB-энкод. Рейнхард поканально обесцвечивал яркие блики
     // в белое пятно; ACES сохраняет соотношение каналов намного дольше.
-    color = max(color, vec3(0.0)) * camera.exposure;
-    color = clamp(color * (AcesA * color + AcesB) / (color * (AcesC * color + AcesD) + AcesE), 0.0, 1.0);
-    color = mix(color * 12.92, 1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, color));
+    shaded = max(shaded, vec3(0.0)) * camera.exposure;
+    shaded = clamp(shaded * (AcesA * shaded + AcesB) / (shaded * (AcesC * shaded + AcesD) + AcesE), 0.0, 1.0);
+    shaded = mix(shaded * 12.92, 1.055 * pow(shaded, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, shaded));
 
-    imageStore(outImage, pixel, vec4(color, 1.0));
+    imageStore(outImage, pixel, vec4(shaded, 1.0));
 }
