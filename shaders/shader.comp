@@ -414,21 +414,40 @@ vec3 ShadowVisibility(vec3 ro, vec3 rd, float maxT)
             }
             else
             {
-                vec3 albedo = mat.color;
-                float absorption = mat.absorption;
-                if (mat.paramsTexture >= 0)
+                // MASK-карточка (cutout-волосы): тень soft по фильтрованной альфе — ровно
+                // как BLEND, только coverage — фильтрованная (экранный LOD) альфа вместо
+                // бинарного LOD 0. «Расчёсанная» тень причёски без двоичного силуэта.
+                if (mat.alphaCutoff >= 0.0)
                 {
                     float w = 1.0 - bary.x - bary.y;
                     vec2 uv = (vec2(hit.u0, hit.tv0) * w + vec2(hit.u1, hit.tv1) * bary.x
                              + vec2(hit.u2, hit.tv2) * bary.y) * 0.5 + 0.5;
-                    vec4 parameters = textureLod(textures[nonuniformEXT(mat.paramsTexture)], uv, 0.0);
-                    absorption = parameters.a;
+                    float coverage = 1.0;
                     if (mat.colorTexture >= 0)
                     {
-                        albedo = textureLod(textures[nonuniformEXT(mat.colorTexture)], uv, 0.0).rgb;
+                        float lod = ScreenSpaceLod(hit, mat.colorTexture);
+                        coverage = textureLod(textures[nonuniformEXT(mat.colorTexture)], uv, lod).a;
                     }
+                    transmit = vec3(1.0 - coverage);
                 }
-                transmit = albedo * (1.0 - clamp(absorption, 0.0, 1.0));
+                else
+                {
+                    vec3 albedo = mat.color;
+                    float absorption = mat.absorption;
+                    if (mat.paramsTexture >= 0)
+                    {
+                        float w = 1.0 - bary.x - bary.y;
+                        vec2 uv = (vec2(hit.u0, hit.tv0) * w + vec2(hit.u1, hit.tv1) * bary.x
+                                 + vec2(hit.u2, hit.tv2) * bary.y) * 0.5 + 0.5;
+                        vec4 parameters = textureLod(textures[nonuniformEXT(mat.paramsTexture)], uv, 0.0);
+                        absorption = parameters.a;
+                        if (mat.colorTexture >= 0)
+                        {
+                            albedo = textureLod(textures[nonuniformEXT(mat.colorTexture)], uv, 0.0).rgb;
+                        }
+                    }
+                    transmit = albedo * (1.0 - clamp(absorption, 0.0, 1.0));
+                }
             }
         }
 
